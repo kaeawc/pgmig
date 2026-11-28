@@ -177,3 +177,79 @@ fn attaching_a_table_with_two_indexes_for_one_parent_index_is_refused_naming_the
     let statements = plan(&diff(&one, &to)).expect("plan").statements;
     assert_eq!(statements, ["ALTER TABLE public.t ATTACH PARTITION public.t_2 FOR VALUES FROM (1) TO (10)"]);
 }
+
+/// A partition detached from a parent with a key and an index keeps its rows, and its copies of
+/// them, which the plan renames to the names the desired state gives them.
+#[test]
+fn a_partition_detached_from_a_keyed_parent_keeps_its_rows_and_takes_the_desired_names() {
+    let db = TestDb::new();
+    db.connect()
+        .batch(&format!(
+            "{PARENT}
+             CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+             CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);
+             INSERT INTO t (id, v) VALUES (1, 'a'), (150, 'b'), (160, 'c');"
+        ))
+        .expect("load");
+    let from = inspect(&mut db.connect()).expect("inspect");
+    // The model has the names of the partition's copies, which Postgres chose.
+    let copies = &from.tables[&q("t_2")].inherited;
+    assert_eq!(copies.constraints.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["t_2_pkey"]);
+    assert_eq!(copies.indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["t_2_v_idx"]);
+
+    let (mut sh, _db) = shadow();
+    sh.load(&format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_2_id PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''));
+         CREATE INDEX t_2_by_v ON t_2 (v);"
+    ))
+    .expect("load");
+    let to = inspect(sh.conn()).expect("inspect");
+    let p = plan(&diff(&from, &to)).expect("plan");
+    assert_eq!(
+        p.statements,
+        [
+            "ALTER INDEX public.t_2_v_idx RENAME TO t_2_by_v",
+            "ALTER TABLE public.t DETACH PARTITION public.t_2",
+            "ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_id",
+        ]
+    );
+    apply(&db.conninfo, &p).expect("apply");
+    let now = inspect(&mut db.connect()).expect("inspect");
+    assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
+    let rows = |sql: &str| -> Vec<Vec<Option<String>>> { db.connect().query(sql).expect("query") };
+    assert_eq!(
+        rows("SELECT id::text, v FROM t_2 ORDER BY id"),
+        [[Some("150".into()), Some("b".into())], [Some("160".into()), Some("c".into())]]
+    );
+    assert_eq!(rows("SELECT count(*)::text FROM t"), [[Some("1".into())]]);
+}
+
+/// A plain partition (its parent has no key or index) is detached and attached as before: a
+/// re-bound partition is detached and attached again, a detached one is left standing alone.
+#[test]
+fn a_partition_of_a_parent_without_keys_is_detached_and_attached_as_before() {
+    let base = "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id);";
+    let from = model(&format!(
+        "{base}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    ));
+    let (mut sh, _db) = shadow();
+    sh.load(&format!(
+        "{base}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (50);
+         CREATE TABLE t_2 (id int NOT NULL, v text);"
+    ))
+    .expect("load");
+    let to = inspect(sh.conn()).expect("inspect");
+    assert_eq!(
+        plan(&diff(&from, &to)).expect("plan").statements,
+        [
+            "ALTER TABLE public.t DETACH PARTITION public.t_2",
+            "ALTER TABLE public.t DETACH PARTITION public.t_1",
+            "ALTER TABLE public.t ATTACH PARTITION public.t_1 FOR VALUES FROM (1) TO (50)",
+        ]
+    );
+}

@@ -113,7 +113,9 @@
 //! its parent. A re-bound partition (detached and attached again with a new bound) is detached
 //! after its parent's changes, which reach it while it is attached, and attached right after
 //! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). An index on a partitioned table,
-//! which Postgres prints `ON ONLY`, is created on its partitions too.
+//! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
+//! `NOT NULL` (a column change with `ancestors`) are set after its ancestors' changes to the
+//! column, which Postgres applies to it too.
 //!
 //! # Domains and composite types
 //!
@@ -573,6 +575,16 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
     match change {
         // After the changes to its parent, which reach it while it is attached.
         Change::DetachPartition { table, .. } if partitions.rebound.contains(table) => 12,
+        // A partition's own default and NOT NULL: after its ancestors' changes to the column, which
+        // reach it (see `of_ancestors`), and before its constraints are added.
+        Change::SetDefault { ancestors, .. }
+        | Change::DropDefault { ancestors, .. }
+        | Change::SetNotNull { ancestors, .. }
+        | Change::DropNotNull { ancestors, .. }
+            if !ancestors.is_empty() =>
+        {
+            9
+        }
         // Planned on their own, before everything else (see the module doc).
         Change::AddEnumValue { .. } | Change::UnsupportedEnumChange { .. } => 0,
         Change::UnsupportedDomainChange { .. } | Change::UnsupportedCompositeChange { .. } | Change::UnsupportedPartitionChange { .. } => 0,
@@ -1024,19 +1036,31 @@ fn object_deps(change: &Change) -> Deps {
             };
             Deps { requires, ..Deps::default() }
         }
-        Change::SetDefault { table, column: c, sequences: used, old_sequences, .. } => Deps {
-            alters: vec![column(table, c)],
-            requires: [vec![in_table(table)], sequences(used)].concat(),
+        Change::SetDefault { table, column: c, sequences: used, old_sequences, ancestors, .. } => Deps {
+            alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
+            requires: [vec![in_table(table)], sequences(used), of_ancestors(ancestors, c)].concat(),
             releases: sequences(old_sequences.iter().filter(|s| !used.contains(s))),
             ..Deps::default()
         },
-        Change::DropDefault { table, column: c, sequences: used } => {
-            Deps { alters: vec![column(table, c)], requires: vec![in_table(table)], releases: sequences(used), ..Deps::default() }
-        }
-        Change::SetNotNull { table, column: c } | Change::DropNotNull { table, column: c } => {
-            Deps { alters: vec![column(table, c)], requires: vec![in_table(table)], ..Deps::default() }
-        }
+        Change::DropDefault { table, column: c, sequences: used, ancestors } => Deps {
+            alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
+            requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
+            releases: sequences(used),
+            ..Deps::default()
+        },
+        Change::SetNotNull { table, column: c, ancestors } | Change::DropNotNull { table, column: c, ancestors } => Deps {
+            alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
+            requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
+            ..Deps::default()
+        },
     }
+}
+
+/// The column `c` of a partition's `ancestors`: a change to the partition's own column alters
+/// them after the ancestors' changes to it (and requires them, after one is added), which Postgres
+/// applies to the partition too.
+fn of_ancestors(ancestors: &[QualName], c: &str) -> Vec<Object> {
+    ancestors.iter().map(|t| Object::Column(t.clone(), c.to_owned())).collect()
 }
 
 /// A table's or domain's constraint (a domain and a table never share a name: the table's row type
@@ -1372,8 +1396,8 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let using = using.as_ref().map(|u| format!(" USING {u}")).unwrap_or_default();
             format!("ALTER TABLE {} ALTER COLUMN {} TYPE {type_name}{using}", n(table), quote_ident(column))
         }
-        Change::SetNotNull { table, column } => format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", n(table), quote_ident(column)),
-        Change::DropNotNull { table, column } => format!("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL", n(table), quote_ident(column)),
+        Change::SetNotNull { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", n(table), quote_ident(column)),
+        Change::DropNotNull { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL", n(table), quote_ident(column)),
         Change::SetDefault { table, column, default, .. } => {
             format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default}", n(table), quote_ident(column))
         }
@@ -1490,6 +1514,7 @@ mod tests {
             indexes: vec![],
             partition_key: None,
             partition_of: None,
+            inherited: Default::default(),
         }
     }
 
@@ -1569,7 +1594,14 @@ mod tests {
     fn a_type_change_with_using_runs_between_dropping_and_setting_the_default() {
         let t = QualName::new("public", "t");
         let changes = [
-            Change::SetDefault { table: t.clone(), column: "n".into(), default: "1".into(), sequences: vec![], old_sequences: vec![] },
+            Change::SetDefault {
+                table: t.clone(),
+                column: "n".into(),
+                default: "1".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                ancestors: vec![],
+            },
             Change::AlterColumnType {
                 table: t.clone(),
                 column: "n".into(),
@@ -1578,7 +1610,7 @@ mod tests {
                 old_type_ref: None,
                 using: Some("n::integer".into()),
             },
-            Change::DropDefault { table: t, column: "n".into(), sequences: vec![] },
+            Change::DropDefault { table: t, column: "n".into(), sequences: vec![], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -1595,9 +1627,9 @@ mod tests {
         let t = QualName::new("public", "t");
         let changes = [
             Change::DropSchema("old".into()),
-            Change::SetNotNull { table: t.clone(), column: "a".into() },
+            Change::SetNotNull { table: t.clone(), column: "a".into(), ancestors: vec![] },
             Change::CreateTable(table("public", "b", vec![])),
-            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![] },
+            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![], ancestors: vec![] },
             Change::CreateTable(table("public", "a", vec![])),
             Change::CreateSchema("new".into()),
         ];
@@ -1696,6 +1728,7 @@ mod tests {
                 default: "'b'::app.mood".into(),
                 sequences: vec![],
                 old_sequences: vec![],
+                ancestors: vec![],
             },
             add("a", EnumPosition::Before("c".into())),
             Change::CreateSchema("other".into()),
@@ -1767,7 +1800,14 @@ mod tests {
         let changes = [
             add("a", EnumPosition::End),
             rename.clone(),
-            Change::SetDefault { table: t, column: "m".into(), default: "'a'::app.mood".into(), sequences: vec![], old_sequences: vec![] },
+            Change::SetDefault {
+                table: t,
+                column: "m".into(),
+                default: "'a'::app.mood".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                ancestors: vec![],
+            },
         ];
         let p = plan(&changes).expect("plan");
         assert_eq!(
@@ -1795,6 +1835,7 @@ mod tests {
                 default: "'new'::app.mood".into(),
                 sequences: vec![],
                 old_sequences: vec![],
+                ancestors: vec![],
             },
             Change::RenameEnumValue { name: QualName::new("app", "mood"), from: "it's".into(), to: "new".into() },
         ];
@@ -1896,7 +1937,7 @@ mod tests {
         let changes = [
             Change::AddIdentity { table: t.clone(), column: "id".into(), type_name: "integer".into(), identity },
             Change::DropSequence(sequence("t_id_seq", "integer", opts("integer", 1))),
-            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq] },
+            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -1920,6 +1961,7 @@ mod tests {
                 default: "nextval('t_id_seq'::regclass)".into(),
                 sequences: vec![seq.clone()],
                 old_sequences: vec![],
+                ancestors: vec![],
             },
             Change::SetSequenceOwner { name: seq, owned_by: Some(OwnedBy { table: t.clone(), column: "id".into() }), old: None },
             Change::DropIdentity { table: t, column: "id".into(), sequence: QualName::new("public", "t_id_seq") },
@@ -2129,7 +2171,7 @@ mod tests {
     fn a_key_is_dropped_before_its_column_changes_and_added_after() {
         let t = QualName::new("public", "t");
         let changes = [
-            Change::DropNotNull { table: t.clone(), column: "id".into() },
+            Change::DropNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
             Change::AddConstraint { table: t.clone(), constraint: pkey("t") },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -3100,6 +3142,53 @@ mod tests {
     }
 
     #[test]
+    fn a_partitions_own_default_and_not_null_follow_its_ancestors_changes_to_the_column() {
+        let (c, p1, p) = (QualName::new("public", "c"), QualName::new("public", "p1"), QualName::new("public", "p"));
+        let seq = QualName::new("public", "s");
+        // The diff's order: the partitions' own changes after the parents', shallower first. The
+        // parent's default waits for its sequence, and its column changes run in earlier phases.
+        let changes = [
+            Change::SetDefault {
+                table: p.clone(),
+                column: "v".into(),
+                default: "nextval('public.s'::regclass)".into(),
+                sequences: vec![seq.clone()],
+                old_sequences: vec![],
+                ancestors: vec![],
+            },
+            Change::DropNotNull { table: p.clone(), column: "w".into(), ancestors: vec![] },
+            Change::SetDefault {
+                table: p1.clone(),
+                column: "v".into(),
+                default: "7".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                ancestors: vec![p.clone()],
+            },
+            Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p1.clone(), p.clone()] },
+            Change::SetNotNull { table: c.clone(), column: "w".into(), ancestors: vec![p1.clone(), p.clone()] },
+            Change::CreateSequence(sequence("s", "bigint", SequenceOptions::defaults("bigint", 1).expect("options"))),
+        ];
+        let statements = sql(&changes);
+        assert_eq!(
+            statements[1..],
+            [
+                "ALTER TABLE public.p ALTER COLUMN v SET DEFAULT nextval('public.s'::regclass)",
+                "ALTER TABLE public.p ALTER COLUMN w DROP NOT NULL",
+                "ALTER TABLE public.p1 ALTER COLUMN v SET DEFAULT 7",
+                "ALTER TABLE public.c ALTER COLUMN v DROP DEFAULT",
+                "ALTER TABLE public.c ALTER COLUMN w SET NOT NULL",
+            ],
+            "{statements:?}"
+        );
+        // The JSON leaves `ancestors` out when empty.
+        let plain = serde_json::to_string(&changes[1]).expect("serialize");
+        assert!(!plain.contains("ancestors"), "{plain}");
+        let back: Change = serde_json::from_str(&serde_json::to_string(&changes[4]).expect("serialize")).expect("deserialize");
+        assert_eq!(back, changes[4]);
+    }
+
+    #[test]
     fn a_rebound_partition_is_detached_after_its_parent_changes_and_a_detached_one_before() {
         let (c, p) = (QualName::new("public", "c"), QualName::new("public", "p"));
         let columns = vec!["id".to_owned(), "v".to_owned()];
@@ -3109,7 +3198,7 @@ mod tests {
         // The parent's changes, which reach the partition while it is attached.
         let parent = [
             Change::AddColumn { table: p.clone(), column: col("w", None) },
-            Change::SetNotNull { table: p.clone(), column: "v".into() },
+            Change::SetNotNull { table: p.clone(), column: "v".into(), ancestors: vec![] },
             Change::DropColumn { table: p.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::AddConstraint { table: p.clone(), constraint: constraint("p_v", ConstraintKind::Check, "CHECK ((v > 0))", &["v"]) },
             Change::DropIndex { table: p.clone(), index: index("p", "p_v_idx", "(v)", &["v"]) },
@@ -3143,7 +3232,7 @@ mod tests {
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "DEFAULT".into() };
         let attach = Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone() };
         let add = Change::AddColumn { table: c.clone(), column: col("id", None) };
-        let not_null = Change::SetNotNull { table: c.clone(), column: "id".into() };
+        let not_null = Change::SetNotNull { table: c.clone(), column: "id".into(), ancestors: vec![] };
         assert_eq!(
             sql(&[attach, not_null.clone(), add]),
             [

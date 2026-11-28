@@ -3,13 +3,15 @@
 //! A partition's model holds only what is its own ([`pgmig_model::Table::partition_of`]). A table
 //! that stops or starts being a partition is compared as the standalone table it is before
 //! `DETACH PARTITION` or must be before `ATTACH PARTITION`: [`prepare`] puts those tables in
-//! copies of the two models, and the diff compares the copies.
+//! copies of the two models, and the diff compares the copies. The columns a partition has of its
+//! own (a default or `NOT NULL` other than its parent's) and their comments are planned here and
+//! left out of the copies.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Constraint, ConstraintKind, Model, PartitionOf, QualName, Table, inherited_constraint, inherited_index, partition_column_own,
-    quote_ident,
+    Column, Constraint, ConstraintKind, Inherited, Model, PartitionOf, QualName, Table, inherited_constraint, inherited_index,
+    partition_column_own, quote_ident,
 };
 
 use crate::{Change, CommentTarget};
@@ -24,26 +26,24 @@ pub(crate) struct Prepared {
 /// See the module doc. Partition changes that cannot be planned are
 /// [`Change::UnsupportedPartitionChange`]; the table is then compared as it is.
 ///
-/// A partition's column that differs from its parent's only by a comment is the parent's: it is
-/// left out of the copies, and its comment is set with `COMMENT ON COLUMN` here.
+/// The comments on a partition's columns are set with `COMMENT ON COLUMN` here, and the default
+/// and `NOT NULL` of a new or kept partition's own columns with [`own_columns`]; the copies leave
+/// those columns out.
 pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
     let (sa, comments_a) = split_comments(a);
     let (sb, comments_b) = split_comments(b);
     let mut out = Prepared { a: sa, b: sb, changes: Vec::new() };
     let (sa, sb) = (out.a.clone(), out.b.clone());
+    // The changes to partitions' own columns, by how deep the partition is: Postgres applies a
+    // partition's change to its own partitions too, so theirs go after it.
+    let mut own = Own::new();
     for (name, new) in &sb.tables {
         if new.partition_of.is_some() && sa.tables.get(name).is_none_or(|old| old.partition_of.is_some()) {
             column_comments(name, &comments_a, &comments_b, &mut out.changes);
         }
         let Some(old) = sa.tables.get(name) else {
-            if new.partition_of.is_some() && !new.columns.is_empty() {
-                out.changes.push(unsupported(
-                    name,
-                    format!(
-                        "a new partition cannot have columns that differ from its parent's ({})",
-                        column_list(new.columns.iter().map(|c| c.name.as_str()))
-                    ),
-                ));
+            if new.partition_of.is_some() {
+                own_columns(None, b, new, &mut out, &mut own);
             }
             continue;
         };
@@ -59,34 +59,41 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
         }
         match (&old.partition_of, &new.partition_of) {
             (None, None) => {}
-            (Some(o), Some(n)) => kept_partition(a, b, old, new, o, n, &mut out),
-            (Some(o), None) => detach(a, old, o, &mut out),
+            (Some(o), Some(n)) => {
+                if o.parent == n.parent {
+                    own_columns(Some((a, old)), b, new, &mut out, &mut own);
+                }
+                kept_partition(a, b, new, o, n, &mut out);
+            }
+            (Some(o), None) => detach(a, b, old, o, &mut out),
             (None, Some(n)) => attach(b, old, new, n, &mut out),
         }
     }
+    own.sort_by_key(|(depth, _)| *depth);
+    out.changes.extend(own.into_iter().map(|(_, c)| c));
     out
 }
+
+/// Changes to partitions' own columns, with how deep the partition is ([`own_columns`]).
+type Own = Vec<(usize, Change)>;
 
 /// Comments by partition and column name.
 type Comments = BTreeMap<(QualName, String), String>;
 
-/// `m` without the partitions' columns that differ from their parent's only by a comment
-/// ([`partition_column_own`]), and those columns' comments.
+/// `m` with the comments on the partitions' columns taken out, and without the columns that differ
+/// from their parent's only by a comment ([`partition_column_own`]); and those comments.
 fn split_comments(m: &Model) -> (Model, Comments) {
     let mut out = m.clone();
     let mut comments = Comments::new();
     for t in out.tables.values_mut() {
         let Some(parent) = t.partition_of.as_ref().and_then(|p| m.table_columns(&p.parent)) else { continue };
         let name = t.name.clone();
-        t.columns.retain(|c| match parent.iter().find(|p| p.name == c.name) {
-            Some(p) if !partition_column_own(c, p) => {
-                if let Some(comment) = &c.comment {
-                    comments.insert((name.clone(), c.name.clone()), comment.clone());
-                }
-                false
+        for c in &mut t.columns {
+            if let Some(comment) = c.comment.take() {
+                comments.insert((name.clone(), c.name.clone()), comment);
             }
-            _ => true,
-        });
+        }
+        t.columns.retain(|c| parent.iter().find(|p| p.name == c.name).is_none_or(|p| partition_column_own(c, p)));
     }
     (out, comments)
 }
@@ -129,46 +136,18 @@ fn column_names(m: &Model, table: &QualName) -> Vec<String> {
 }
 
 /// A table that is a partition in both models: the same, re-bound (detached and attached again
-/// with the new bound), or moved to another parent (unsupported).
-fn kept_partition(a: &Model, b: &Model, old: &Table, new: &Table, o: &PartitionOf, n: &PartitionOf, out: &mut Prepared) {
+/// with the new bound), or moved to another parent (unsupported). Its own columns are planned by
+/// [`own_columns`].
+fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &PartitionOf, out: &mut Prepared) {
     let name = &new.name;
-    if old.columns != new.columns {
-        out.changes.push(unsupported(
-            name,
-            "the columns of a partition that differ from its parent's cannot change: Postgres applies the parent's column changes to its partitions".to_owned(),
-        ));
-        return;
-    }
-    // A column the partition holds as its own while the parent's changes: the change would reach
-    // the partition too.
-    let (Some(pa), Some(pb)) = (a.table_columns(&o.parent), b.table_columns(&n.parent)) else { return };
-    let changed: Vec<&str> = new
-        .columns
-        .iter()
-        .filter(|c| {
-            let (x, y) = (pa.iter().find(|p| p.name == c.name), pb.iter().find(|p| p.name == c.name));
-            x.map(|x| (&x.default, x.not_null)) != y.map(|y| (&y.default, y.not_null))
-        })
-        .map(|c| c.name.as_str())
-        .collect();
-    if !changed.is_empty() {
-        out.changes.push(unsupported(
-            name,
-            format!(
-                "its own default or NOT NULL of {} would be overwritten by the change to the parent's column, which Postgres applies to its partitions",
-                column_list(changed.into_iter())
-            ),
-        ));
-        return;
-    }
-    if o == n {
-        return;
-    }
     if o.parent != n.parent {
         out.changes.push(unsupported(
             name,
             format!("a partition of {} cannot become a partition of {}; detach it and attach it by hand", o.parent, n.parent),
         ));
+        return;
+    }
+    if o == n {
         return;
     }
     out.changes.push(Change::DetachPartition { table: name.clone(), parent: o.parent.clone(), columns: column_names(a, name) });
@@ -179,39 +158,163 @@ fn kept_partition(a: &Model, b: &Model, old: &Table, new: &Table, o: &PartitionO
 }
 
 /// A partition of `a` that is a standalone table in `b`: `DETACH PARTITION`, then the table as it
-/// is once detached (with its parent's columns, checks and foreign keys) is compared with `b`'s.
-fn detach(a: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
+/// is once detached is compared with `b`'s. It keeps its parent's columns, checks and foreign keys
+/// (under the parent's names), and its copies of its parent's indexes and primary key, unique and
+/// exclusion constraints under their own names ([`Table::inherited`]): a copy that `b`'s table has
+/// under another name (the same definition, a name `b` gives no other) is renamed
+/// ([`Change::RenameIndex`], [`Change::RenameConstraint`]); the others are compared as they are, so
+/// one `b` lacks is dropped.
+fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
     let name = &old.name;
     let ancestors = a.partition_ancestors(name);
-    let named_by_server = |t: &&&Table| {
-        !t.indexes.is_empty()
-            || t.constraints
-                .iter()
-                .any(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion))
-    };
-    if let Some(t) = ancestors.iter().find(named_by_server) {
-        out.changes.push(unsupported(
-            name,
-            format!(
-                "it cannot be detached from {} while {} has indexes or primary key, unique or exclusion constraints: the detached table keeps its copies of them under names Postgres chose; detach it by hand",
-                o.parent, t.name
-            ),
-        ));
-        return;
-    }
     let Some(columns) = a.table_columns(name) else {
         out.changes.push(unsupported(name, format!("it cannot be detached from {}, which pgmig does not manage", o.parent)));
         return;
     };
-    let mut detached = Table { columns, partition_of: None, ..old.clone() };
-    for c in ancestors.iter().flat_map(|t| &t.constraints) {
+    // A model read by an older pgmig has no copies.
+    if let Some(parent) = ancestors.first() {
+        let keys = parent.constraints.iter().filter(|c| keyed(c)).count() + parent.inherited.constraints.len();
+        let indexes = parent.indexes.len() + parent.inherited.indexes.len();
+        if old.inherited.constraints.len() != keys || old.inherited.indexes.len() != indexes {
+            out.changes.push(unsupported(
+                name,
+                format!(
+                    "it cannot be detached from {}: the model does not have the names of its copies of {}'s indexes and primary key, unique or exclusion constraints, which the detached table keeps; inspect the database again",
+                    o.parent, parent.name
+                ),
+            ));
+            return;
+        }
+    }
+    let Inherited { constraints: keys, indexes } = old.inherited.clone();
+    let mut detached = Table { columns, partition_of: None, inherited: Inherited::default(), ..old.clone() };
+    for c in ancestors.iter().flat_map(|t| &t.constraints).filter(|c| !keyed(c)) {
         if detached.constraint(&c.name).is_none() {
             detached.constraints.push(Constraint { on_partitioned_table: old.partition_key.is_some(), ..c.clone() });
         }
     }
-    detached.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     out.changes.push(Change::DetachPartition { table: name.clone(), parent: o.parent.clone(), columns: column_names(a, name) });
+    let target = b.tables.get(name);
+    // Not to a name the detached table has, nor one a copy had (a copy's index and constraint
+    // names share the table's namespace).
+    let copy_names: BTreeSet<String> = keys.iter().map(|c| c.name.clone()).chain(indexes.iter().map(|i| i.name.clone())).collect();
+    let taken = |t: &Table, n: &str| t.constraint(n).is_some() || t.index(n).is_some() || copy_names.contains(n);
+    for mut copy in keys {
+        let renamed = target.and_then(|t| {
+            t.constraint(&copy.name).is_none().then_some(())?;
+            t.constraints.iter().find(|c| c.kind == copy.kind && c.definition == copy.definition && !taken(&detached, &c.name))
+        });
+        if let Some(to) = renamed {
+            out.changes.push(Change::RenameConstraint { table: name.clone(), from: copy.name.clone(), to: to.clone() });
+            copy = Constraint { name: to.name.clone(), index_definition: to.index_definition.clone(), ..copy };
+        }
+        detached.constraints.push(copy);
+    }
+    for mut copy in indexes {
+        let renamed = target.and_then(|t| {
+            t.index(&copy.name).is_none().then_some(())?;
+            t.indexes.iter().find(|i| inherited_index(name, &copy, name, i) && !taken(&detached, &i.name))
+        });
+        if let Some(to) = renamed {
+            out.changes.push(Change::RenameIndex { table: name.clone(), from: copy.name.clone(), to: to.name.clone() });
+            copy = pgmig_model::Index { name: to.name.clone(), definition: to.definition.clone(), ..copy };
+        }
+        detached.indexes.push(copy);
+    }
+    detached.constraints.sort_by(|x, y| x.name.cmp(&y.name));
+    detached.indexes.sort_by(|x, y| x.name.cmp(&y.name));
     out.a.tables.insert(name.clone(), detached);
+}
+
+/// A primary key, unique or exclusion constraint: a partition's copy of one is named by the server.
+fn keyed(c: &Constraint) -> bool {
+    matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
+}
+
+/// The changes that give partition `new` of `b` the default and `NOT NULL` it has of its own (see
+/// [`partition_column_own`]), from what its columns are once its ancestors' changes have reached
+/// it: Postgres applies a change to a parent's column default, `NOT NULL` or type to its
+/// partitions too, and a new partition starts with its parent's columns. `old` is `a` and the
+/// table there when it is a partition in both. A parent's column whose default (or `NOT NULL`)
+/// does not change leaves the partition's own as it was.
+///
+/// The changes carry the partition's ancestors, so they run after the ancestors' (see
+/// [`Change::SetNotNull`]); the partition's columns are then left out of the copies. Postgres
+/// refuses a partition column of another type than its parent's, and a partition's column
+/// without `NOT NULL` when its parent's has it: those are [`Change::UnsupportedPartitionChange`].
+fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut Prepared, own: &mut Own) {
+    let name = &new.name;
+    let Some(parent) = new.partition_of.as_ref().map(|p| &p.parent) else { return };
+    let (Some(desired), Some(parents)) = (b.table_columns(name), b.table_columns(parent)) else { return };
+    let before = old.and_then(|(a, t)| Some((a.table_columns(&t.name)?, a.table_columns(&t.partition_of.as_ref()?.parent)?)));
+    let ancestors: Vec<QualName> = b.partition_ancestors(name).iter().map(|t| t.name.clone()).collect();
+    let find = |columns: &[Column], c: &str| columns.iter().find(|x| x.name == c).cloned();
+    let mut changes = Vec::new();
+    let mut refused = Vec::new();
+    for d in &desired {
+        let Some(y) = find(&parents, &d.name) else { continue };
+        let start = match before.as_ref().and_then(|(cols, pcols)| Some((find(cols, &d.name)?, find(pcols, &d.name)?))) {
+            Some((mut s, x)) => {
+                if x.type_name != y.type_name {
+                    s.type_name = y.type_name.clone();
+                }
+                if x.default != y.default {
+                    s.default = y.default.clone();
+                    s.default_sequences = y.default_sequences.clone();
+                }
+                if x.not_null != y.not_null {
+                    s.not_null = y.not_null;
+                }
+                s
+            }
+            None => y.clone(),
+        };
+        let (table, column) = (name.clone(), d.name.clone());
+        if d.type_name != y.type_name {
+            refused.push(format!(
+                "its column {} cannot have a type other than its parent's ({} rather than {})",
+                quote_ident(&d.name),
+                d.type_name,
+                y.type_name
+            ));
+            continue;
+        }
+        if !d.not_null && y.not_null {
+            refused.push(format!("its column {} cannot drop NOT NULL: its parent's column is NOT NULL", quote_ident(&d.name)));
+            continue;
+        }
+        match (&start.default, &d.default) {
+            (s, Some(default)) if s.as_ref() != Some(default) => changes.push(Change::SetDefault {
+                table: table.clone(),
+                column: column.clone(),
+                default: default.clone(),
+                sequences: d.default_sequences.clone(),
+                old_sequences: start.default_sequences.clone(),
+                ancestors: ancestors.clone(),
+            }),
+            (Some(_), None) => changes.push(Change::DropDefault {
+                table: table.clone(),
+                column: column.clone(),
+                sequences: start.default_sequences.clone(),
+                ancestors: ancestors.clone(),
+            }),
+            _ => {}
+        }
+        match (start.not_null, d.not_null) {
+            (false, true) => changes.push(Change::SetNotNull { table, column, ancestors: ancestors.clone() }),
+            (true, false) => changes.push(Change::DropNotNull { table, column, ancestors: ancestors.clone() }),
+            _ => {}
+        }
+    }
+    if !refused.is_empty() {
+        out.changes.push(unsupported(name, refused.join("; ")));
+    }
+    own.extend(changes.into_iter().map(|c| (ancestors.len(), c)));
+    for m in [&mut out.a, &mut out.b] {
+        if let Some(t) = m.tables.get_mut(name).filter(|t| t.partition_of.is_some()) {
+            t.columns.clear();
+        }
+    }
 }
 
 /// A standalone table of `a` that is a partition in `b`: the table is first made what `ATTACH
@@ -220,12 +323,20 @@ fn detach(a: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
 /// indexes for one parent index are refused), then attached.
 fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepared) {
     let name = &new.name;
-    if !new.columns.is_empty() {
+    // Its own defaults and NOT NULL it is given while it stands alone, and keeps once attached.
+    let parents = b.table_columns(&n.parent).unwrap_or_default();
+    let retyped: Vec<&str> = new
+        .columns
+        .iter()
+        .filter(|c| parents.iter().any(|p| p.name == c.name && p.type_name != c.type_name))
+        .map(|c| c.name.as_str())
+        .collect();
+    if !retyped.is_empty() {
         out.changes.push(unsupported(
             name,
             format!(
-                "a table attached as a partition cannot have columns that differ from its parent's ({})",
-                column_list(new.columns.iter().map(|c| c.name.as_str()))
+                "a table attached as a partition cannot have columns of another type than its parent's ({})",
+                column_list(retyped.into_iter())
             ),
         ));
         return;
@@ -235,7 +346,7 @@ fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepar
         return;
     };
     let ancestors = b.partition_ancestors(name);
-    let mut attached = Table { columns, partition_of: None, ..new.clone() };
+    let mut attached = Table { columns, partition_of: None, inherited: Inherited::default(), ..new.clone() };
     for c in &old.constraints {
         if attached.constraint(&c.name).is_none() && ancestors.iter().any(|t| t.constraints.iter().any(|pc| inherited_constraint(pc, c))) {
             attached.constraints.push(c.clone());

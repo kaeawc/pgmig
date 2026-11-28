@@ -1495,8 +1495,10 @@ mod tests {
 
     #[test]
     fn responses_round_trip() {
-        let changes =
-            vec![Change::CreateSchema("app".into()), Change::SetNotNull { table: QualName::new("app", "t"), column: "id".into() }];
+        let changes = vec![
+            Change::CreateSchema("app".into()),
+            Change::SetNotNull { table: QualName::new("app", "t"), column: "id".into(), ancestors: vec![] },
+        ];
         let skipped = vec![Skipped {
             kind: crate::ChangeKind::DropSchema,
             object: "old".into(),

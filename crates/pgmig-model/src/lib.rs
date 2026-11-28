@@ -105,6 +105,37 @@ pub struct Table {
     /// left out of it when `None`: not a partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_of: Option<PartitionOf>,
+    /// A partition's copies of the indexes and primary key, unique and exclusion constraints it has
+    /// from its parent, as the catalog has them on the partition (see [`Inherited`]). Empty for a
+    /// table that is not a partition. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Inherited::is_empty")]
+    pub inherited: Inherited,
+}
+
+/// A partition's copies of its parent's indexes and of its parent's primary key, unique and
+/// exclusion constraints (the parent's own and those it has from its own parent): the partition's
+/// indexes attached to its parent's (`pg_inherits`), and its constraints whose `conparentid` is
+/// the parent's. They are the parent's while the table is a partition, under names Postgres chose
+/// (after the partition, when it created them) or the table had (when it was attached): the diff
+/// does not compare them, and they are not in the fingerprint. A table detached keeps them, so the
+/// diff compares them with the table it becomes. Checks and foreign keys are not here: a
+/// partition's copies of those have the parent's names.
+///
+/// On pgmem, which leaves `conparentid` and the attached index's `pg_inherits` row unset
+/// (kaeawc/pgmem#205, kaeawc/pgmem#289), they are those the partition has defined like its
+/// parent's ([`inherited_constraint`], [`inherited_index`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inherited {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<Constraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<Index>,
+}
+
+impl Inherited {
+    pub fn is_empty(&self) -> bool {
+        self.constraints.is_empty() && self.indexes.is_empty()
+    }
 }
 
 /// What a partition is a partition of.
@@ -957,6 +988,7 @@ mod tests {
                 indexes: vec![index],
                 partition_key: None,
                 partition_of: None,
+                inherited: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1098,6 +1130,7 @@ mod tests {
                 indexes: vec![index],
                 partition_key: None,
                 partition_of: None,
+                inherited: Default::default(),
             },
         );
         let want = r#"{
