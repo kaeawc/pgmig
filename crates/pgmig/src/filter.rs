@@ -20,11 +20,14 @@
 //! enum type, a default using an excluded sequence): the reference is kept by name, and the plan
 //! assumes the object exists. A constraint or index on an excluded column goes with the column
 //! (indexes otherwise follow their table), and so does a sequence `OWNED BY` it (a `serial`'s): owned sequences are managed exactly when their column
-//! is, whatever patterns name the sequence itself.
+//! is, whatever patterns name the sequence itself. A column excluded from a partitioned table is
+//! excluded from its partitions too, with their constraints, indexes and copies of the parent's
+//! over it.
 //!
 //! A [`Filter`] serializes as `{"include": [...], "exclude": [...]}`, each pattern as the string it
 //! was parsed from (in its canonical spelling, [`Pattern`]'s `Display`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use pgmig_model::{Model, QualName};
@@ -197,15 +200,30 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
         None => filter.manages_object(Kind::Sequence, name),
     });
     m.tables.retain(|name, _| filter.manages_object(Kind::Table, name));
+    // A partition's columns are its parent's (the model holds only those it has of its own): a
+    // column left out of a managed table is left out of its partitions too, with the constraints
+    // and indexes over it, and so are the partitions' copies of those (`Table::inherited`), which
+    // a detach counts against the parent's.
+    let gone = |name: &QualName| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let ancestors = model.partition_ancestors(name).into_iter().map(|t| &t.name).filter(|t| filter.manages_object(Kind::Table, t));
+        for t in std::iter::once(name).chain(ancestors) {
+            let columns = model.table_columns(t).unwrap_or_default();
+            out.extend(columns.into_iter().filter(|c| !filter.manages_column(t, &c.name)).map(|c| c.name));
+        }
+        out
+    };
     for t in m.tables.values_mut() {
-        let name = t.name.clone();
-        let gone: Vec<String> = t.columns.iter().filter(|c| !filter.manages_column(&name, &c.name)).map(|c| c.name.clone()).collect();
+        let gone = gone(&t.name);
         if gone.is_empty() {
             continue;
         }
+        let uses = |columns: &[String]| columns.iter().any(|col| gone.contains(col));
         t.columns.retain(|c| !gone.contains(&c.name));
-        t.constraints.retain(|c| !c.columns.iter().any(|col| gone.contains(col)));
-        t.indexes.retain(|i| !i.columns.iter().any(|col| gone.contains(col)));
+        t.constraints.retain(|c| !uses(&c.columns));
+        t.indexes.retain(|i| !uses(&i.columns));
+        t.inherited.constraints.retain(|c| !uses(&c.columns));
+        t.inherited.indexes.retain(|i| !uses(&i.columns));
     }
     m
 }

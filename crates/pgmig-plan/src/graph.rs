@@ -52,6 +52,11 @@ pub enum Object {
     /// so a detach that leaves the partition standing alone runs before them, and an attach (or the
     /// detach of a partition attached again with a new bound) after them.
     Inherited(QualName),
+    /// A partition standing alone once detached: its detach creates it, and the steps dropping,
+    /// renaming or altering what the table has from its parent (its copies of the parent's indexes
+    /// and keys, the parent's checks and foreign keys), which Postgres refuses on a partition,
+    /// require it.
+    Detached(QualName),
     /// A relation name (`pg_class`): tables, sequences and indexes share one namespace per schema.
     /// A step creating or dropping a [`Object::Table`], [`Object::Sequence`] or [`Object::Index`]
     /// creates or drops the relation of its name too, so dropping index `foo` runs before creating

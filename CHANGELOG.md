@@ -82,7 +82,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   them: the model holds them as `Table.inherited` (`constraints`, `indexes`; left out of the JSON
   when empty, and of the fingerprint), and the plan renames a copy the desired table has under
   another name (`ALTER INDEX ... RENAME`, `ALTER TABLE ... RENAME CONSTRAINT`) and drops one it
-  lacks. A changed partition key, a table becoming partitioned or not, a partition moving to
+  lacks. `detach_partition` names what the table has from its parent (`inherited_indexes`,
+  `inherited_constraints`: its copies, and its parent's checks and foreign keys; left out of the
+  JSON when empty): the renames, drops and alterations of those run after the detach (a rename
+  after the drop of whatever else in the schema had the name), and a skipped detach skips them
+  too. A parent's dropped `NOT NULL` is dropped on each kept partition to be without it as well:
+  Postgres 18 keeps a partition's `NOT NULL` that is its own as well as its parent's (a table
+  attached with it), Postgres 15 to 17 drop it with the parent's. A column the filter excludes from
+  a partitioned table is excluded from its partitions too, with their constraints, indexes and
+  copies over it. A changed partition key, a table becoming partitioned or not, a partition moving to
   another parent, a partition column of another type than its parent's or without `NOT NULL` when
   its parent's has it, and a detach planned from a model without the partition's copies (read by
   an older pgmig) are refused as unsupported, naming the table. An index on a partitioned table is

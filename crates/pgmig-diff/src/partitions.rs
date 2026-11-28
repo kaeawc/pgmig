@@ -150,7 +150,13 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     if o == n {
         return;
     }
-    out.changes.push(Change::DetachPartition { table: name.clone(), parent: o.parent.clone(), columns: column_names(a, name) });
+    out.changes.push(Change::DetachPartition {
+        table: name.clone(),
+        parent: o.parent.clone(),
+        columns: column_names(a, name),
+        inherited_indexes: Vec::new(),
+        inherited_constraints: Vec::new(),
+    });
     out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
     if let Some(t) = out.a.tables.get_mut(name) {
         t.partition_of = Some(n.clone());
@@ -163,7 +169,9 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
 /// exclusion constraints under their own names ([`Table::inherited`]): a copy that `b`'s table has
 /// under another name (the same definition, a name `b` gives no other) is renamed
 /// ([`Change::RenameIndex`], [`Change::RenameConstraint`]); the others are compared as they are, so
-/// one `b` lacks is dropped.
+/// one `b` lacks is dropped. The detach names what the table has from its parent, so the planner
+/// runs those renames and drops after it (and after the drop of whatever else in the schema has a
+/// name a copy takes).
 fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
     let name = &old.name;
     let ancestors = a.partition_ancestors(name);
@@ -188,12 +196,20 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
     }
     let Inherited { constraints: keys, indexes } = old.inherited.clone();
     let mut detached = Table { columns, partition_of: None, inherited: Inherited::default(), ..old.clone() };
-    for c in ancestors.iter().flat_map(|t| &t.constraints).filter(|c| !keyed(c)) {
+    let checks: Vec<&Constraint> = ancestors.iter().flat_map(|t| &t.constraints).filter(|c| !keyed(c)).collect();
+    for c in &checks {
         if detached.constraint(&c.name).is_none() {
-            detached.constraints.push(Constraint { on_partitioned_table: old.partition_key.is_some(), ..c.clone() });
+            detached.constraints.push(Constraint { on_partitioned_table: old.partition_key.is_some(), ..(*c).clone() });
         }
     }
-    out.changes.push(Change::DetachPartition { table: name.clone(), parent: o.parent.clone(), columns: column_names(a, name) });
+    let names = |names: Vec<&String>| names.into_iter().cloned().collect::<BTreeSet<String>>().into_iter().collect();
+    out.changes.push(Change::DetachPartition {
+        table: name.clone(),
+        parent: o.parent.clone(),
+        columns: column_names(a, name),
+        inherited_indexes: names(indexes.iter().map(|i| &i.name).collect()),
+        inherited_constraints: names(keys.iter().chain(checks.iter().copied()).map(|c| &c.name).collect()),
+    });
     let target = b.tables.get(name);
     // Not to a name the detached table has, nor one a copy had (a copy's index and constraint
     // names share the table's namespace).
@@ -234,7 +250,9 @@ fn keyed(c: &Constraint) -> bool {
 /// The changes that give partition `new` of `b` the default and `NOT NULL` it has of its own (see
 /// [`partition_column_own`]), from what its columns are once its ancestors' changes have reached
 /// it: Postgres applies a change to a parent's column default, `NOT NULL` or type to its
-/// partitions too, and a new partition starts with its parent's columns. `old` is `a` and the
+/// partitions too, and a new partition starts with its parent's columns. A parent's `NOT NULL`
+/// dropped is dropped on a kept partition that is to be without it too: Postgres 18 keeps one the
+/// partition has of its own as well, which the model cannot tell. `old` is `a` and the
 /// table there when it is a partition in both. A parent's column whose default (or `NOT NULL`)
 /// does not change leaves the partition's own as it was.
 ///
@@ -253,6 +271,9 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
     let mut refused = Vec::new();
     for d in &desired {
         let Some(y) = find(&parents, &d.name) else { continue };
+        // Whether the parent's `NOT NULL` is dropped while the partition's column has it: see
+        // [`Change::DropNotNull`] below.
+        let mut parent_drops_not_null = false;
         let start = match before.as_ref().and_then(|(cols, pcols)| Some((find(cols, &d.name)?, find(pcols, &d.name)?))) {
             Some((mut s, x)) => {
                 if x.type_name != y.type_name {
@@ -263,6 +284,7 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                     s.default_sequences = y.default_sequences.clone();
                 }
                 if x.not_null != y.not_null {
+                    parent_drops_not_null = x.not_null && s.not_null;
                     s.not_null = y.not_null;
                 }
                 s
@@ -302,7 +324,14 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
         }
         match (start.not_null, d.not_null) {
             (false, true) => changes.push(Change::SetNotNull { table, column, ancestors: ancestors.clone() }),
-            (true, false) => changes.push(Change::DropNotNull { table, column, ancestors: ancestors.clone() }),
+            // Postgres 18 keeps a partition's `NOT NULL` that is its own as well as its parent's
+            // (`conislocal` on its `NOT NULL` constraint: a table attached with `NOT NULL`, or one
+            // set on the partition) when the parent's is dropped; Postgres 15 to 17 drop it with
+            // the parent's. The model cannot tell, so it is dropped on the partition too, which
+            // does nothing when it is gone already.
+            (_, false) if start.not_null || parent_drops_not_null => {
+                changes.push(Change::DropNotNull { table, column, ancestors: ancestors.clone() });
+            }
             _ => {}
         }
     }
