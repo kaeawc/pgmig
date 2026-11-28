@@ -13,7 +13,10 @@
 //!   a replacement, the drop and the add or create of one constraint (by table and name) or index
 //!   (by name), is kept or skipped as a pair. A foreign key dropped and added again around the
 //!   index it uses is skipped with that index's replacement, so it is never dropped and left out;
-//! - `c` requires or alters an object `s` creates (a column added by a skipped `add_column`);
+//! - `c` requires or alters an object `s` creates (a column added by a skipped `add_column`; a
+//!   detached partition standing alone, which the drops, renames and alterations of its copies of
+//!   its parent's indexes and keys, and of its parent's checks and foreign keys, need: with
+//!   `detach_partition` skipped they are skipped too);
 //!
 //! and, for what the graph does not record:
 //!
@@ -447,7 +450,13 @@ mod tests {
         let changes = vec![
             Change::RenameTable { from: users, to: "accounts".into() },
             Change::DropConstraint { table: accounts.clone(), constraint: check },
-            Change::DetachPartition { table: QualName::new("public", "p1"), parent: accounts.clone(), columns: vec![] },
+            Change::DetachPartition {
+                table: QualName::new("public", "p1"),
+                parent: accounts.clone(),
+                columns: vec![],
+                inherited_indexes: vec![],
+                inherited_constraints: vec![],
+            },
             Change::AddConstraint { table: QualName::new("public", "o"), constraint: fkey },
             Change::SetComment { target: CommentTarget::Table(accounts), comment: Some("x".into()) },
             Change::DropSchema("other".into()),

@@ -221,6 +221,27 @@ fn plans_with_skipped_changes_apply() {
                 "add_constraint public.c.c_pid_fkey (because add_constraint public.p.p_id_key is skipped)",
             ],
         ),
+        (
+            "partition kept attached keeps what it has from its parent",
+            "CREATE TABLE t (id int NOT NULL, v text, CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> '')) \
+                 PARTITION BY RANGE (id); \
+             CREATE INDEX t_v_idx ON t (v); \
+             CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100); \
+             CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);",
+            "CREATE TABLE t (id int NOT NULL, v text, CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> '')) \
+                 PARTITION BY RANGE (id); \
+             CREATE INDEX t_v_idx ON t (v); \
+             CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100); \
+             CREATE TABLE t_2 (id int NOT NULL, v text); \
+             CREATE INDEX t_2_by_v ON t_2 (v);",
+            &[ChangeKind::DetachPartition],
+            &[
+                "detach_partition public.t_2 (policy)",
+                "rename_index public.t_2_v_idx (because detach_partition public.t_2 is skipped)",
+                "drop_constraint public.t_2.t_2_pkey (because detach_partition public.t_2 is skipped)",
+                "drop_constraint public.t_2.t_v_check (because detach_partition public.t_2 is skipped)",
+            ],
+        ),
     ];
     for (name, from, to, kinds, want) in cases {
         let t = Tmp::new();

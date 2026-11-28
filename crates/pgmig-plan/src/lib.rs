@@ -115,7 +115,10 @@
 //! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). An index on a partitioned table,
 //! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
 //! `NOT NULL` (a column change with `ancestors`) are set after its ancestors' changes to the
-//! column, which Postgres applies to it too.
+//! column, which Postgres applies to it too. A detached partition's drops, renames and alterations
+//! of what it has from its parent (named by the detach) run after the detach, which Postgres
+//! requires ([`graph::Object::Detached`]); a rename of its copy of an index is sorted like the
+//! other renames of copies, after the drop of whatever had the new name.
 //!
 //! # Domains and composite types
 //!
@@ -126,8 +129,8 @@
 //! # Renames
 //!
 //! The renames of rename hints (`RenameTable`, `RenameColumn`, `RenameEnum`, `RenameDomain`,
-//! `RenameCompositeType`, `RenameSequence`, `RenameIndex`; see [`pgmig_diff::rename`]) are not
-//! sorted: they run first, before even the added enum values, because every other change names the
+//! `RenameCompositeType`, `RenameSequence`, `RenameIndex` other than a detached partition's of its
+//! copy of an index; see [`pgmig_diff::rename`]) are not sorted: they run first, before even the added enum values, because every other change names the
 //! objects as they are called once the renames are made. Types, sequences and tables go first, then
 //! columns and indexes, which are named by their table's new name. A rename never uses `IF EXISTS`,
 //! and its statement is the same whatever [`PlanOptions::if_exists`] says. They are no commit point:
@@ -144,7 +147,7 @@ pub mod policy;
 
 pub use policy::{Cause, Skipped, skip};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition};
@@ -359,11 +362,14 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
         .collect();
     let tables = Tables { whole, rekeyed, partitions: Partitions::of(changes) };
     // Hinted renames run first, whatever else is planned: every other change names the objects as
-    // they are called once the renames are made (see [`pgmig_diff::rename`]).
-    let mut renames: Vec<&Change> = changes.iter().filter(|c| rename_rank(c).is_some()).collect();
+    // they are called once the renames are made (see [`pgmig_diff::rename`]). A detached
+    // partition's renames of its copies of its parent's indexes are sorted with the rest: they
+    // follow the detach, and the drop of whatever had the name before ([`graph::Object::Detached`]).
+    let hinted = |c: &&Change| rename_rank(c).is_some() && !tables.partitions.copy_change(c);
+    let mut renames: Vec<&Change> = changes.iter().filter(hinted).collect();
     renames.sort_by_key(|c| rename_rank(c));
     let (adds, rest): (Vec<&Change>, Vec<&Change>) =
-        changes.iter().filter(|c| rename_rank(c).is_none()).partition(|c| matches!(c, Change::AddEnumValue { .. }));
+        changes.iter().filter(|c| !hinted(c)).partition(|c| matches!(c, Change::AddEnumValue { .. }));
     let mut plan = Plan::default();
     plan.statements.extend(renames.iter().map(|c| statement(c, opts)));
     let renamed = plan.statements.len();
@@ -411,16 +417,21 @@ pub(crate) struct Partitions<'a> {
     parents: BTreeSet<&'a QualName>,
     /// Partitions detached and attached again with a new bound.
     rebound: BTreeSet<&'a QualName>,
+    /// The detached partitions' indexes and constraints from their parents, by table (see
+    /// [`Change::DetachPartition`]).
+    copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
 }
 
 impl<'a> Partitions<'a> {
     pub(crate) fn of(changes: &'a [Change]) -> Partitions<'a> {
         let (mut detached, mut attached, mut parents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut copies = BTreeMap::new();
         for c in changes {
             match c {
-                Change::DetachPartition { table, parent, .. } => {
+                Change::DetachPartition { table, parent, inherited_indexes, inherited_constraints, .. } => {
                     detached.insert(table);
                     parents.insert(parent);
+                    copies.insert(table, (inherited_indexes.as_slice(), inherited_constraints.as_slice()));
                 }
                 Change::AttachPartition { table, partition_of, .. } => {
                     attached.insert(table);
@@ -429,8 +440,29 @@ impl<'a> Partitions<'a> {
                 _ => {}
             }
         }
-        let rebound = detached.intersection(&attached).copied().collect();
-        Partitions { parents, rebound }
+        let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
+        copies.retain(|t, _| !rebound.contains(t));
+        Partitions { parents, rebound, copies }
+    }
+
+    /// The detached partition whose index or constraint from its parent `change` drops, renames
+    /// or alters, if it does.
+    fn copy_of(&self, change: &Change) -> Option<&'a QualName> {
+        let (table, name, index) = match change {
+            Change::DropIndex { table, index } => (table, &index.name, true),
+            Change::RenameIndex { table, from, .. } => (table, from, true),
+            Change::DropConstraint { table, constraint } => (table, &constraint.name, false),
+            Change::RenameConstraint { table, from, .. } => (table, from, false),
+            Change::AlterConstraint { table, to } => (table, &to.name, false),
+            _ => return None,
+        };
+        let (&t, &(indexes, constraints)) = self.copies.get_key_value(table)?;
+        if index { indexes } else { constraints }.contains(name).then_some(t)
+    }
+
+    /// Whether `change` drops, renames or alters what a detached partition has from its parent.
+    pub(crate) fn copy_change(&self, change: &Change) -> bool {
+        self.copy_of(change).is_some()
     }
 }
 
@@ -573,6 +605,9 @@ fn unsupported(change: &Change) -> Option<String> {
 /// The tie-break between statements the graph does not order.
 fn phase(change: &Change, partitions: &Partitions) -> u8 {
     match change {
+        // A detached partition's rename of its copy of a parent's index: with the other renames
+        // of what the table has from its parent, after the drops that may free the name.
+        Change::RenameIndex { .. } if partitions.copy_change(change) => 10,
         // After the changes to its parent, which reach it while it is attached.
         Change::DetachPartition { table, .. } if partitions.rebound.contains(table) => 12,
         // A partition's own default and NOT NULL: after its ancestors' changes to the column, which
@@ -644,6 +679,9 @@ fn deps(change: &Change, partitions: &Partitions) -> Deps {
     {
         d.alters.push(Object::Inherited(t.clone()));
     }
+    if let Some(t) = partitions.copy_of(change) {
+        d.requires.push(Object::Detached(t.clone()));
+    }
     // Tables, sequences and indexes share the relation namespace (see [`Object::Relation`]).
     let relations = |objects: &[Object]| -> Vec<Object> {
         objects
@@ -699,13 +737,13 @@ fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
             releases: vec![Object::Table(parent.clone())],
             ..Deps::default()
         }),
-        Change::DetachPartition { table, parent, columns } => Some(Deps {
+        Change::DetachPartition { table, parent, columns, .. } => Some(Deps {
+            creates: vec![Object::Detached(table.clone())],
             drops: vec![Object::Partition(table.clone())],
             // Before the table standing alone changes, and before the parent's columns change or go.
             alters: [of(table, columns), of(parent, columns), vec![Object::Inherited(parent.clone())]].concat(),
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             releases: [vec![Object::Table(parent.clone())], of(parent, columns)].concat(),
-            ..Deps::default()
         }),
         Change::AttachPartition { table, partition_of, columns } => {
             let parent = &partition_of.parent;
@@ -1082,10 +1120,12 @@ fn constraint_index(table: &QualName, c: &Constraint, name: &str) -> Vec<Object>
     }
 }
 
-/// A table's indexes: its own and its constraints'.
+/// A table's indexes: its own and its constraints', and a partition's copies of its parent's.
 fn table_indexes(t: &pgmig_model::Table) -> Vec<Object> {
     let mut out: Vec<Object> = t.constraints.iter().flat_map(|c| constraint_index(&t.name, c, &c.name)).collect();
     out.extend(t.indexes.iter().map(|i| index_object(&t.name, &i.name)));
+    out.extend(t.inherited.indexes.iter().map(|i| index_object(&t.name, &i.name)));
+    out.extend(t.inherited.constraints.iter().flat_map(|c| constraint_index(&t.name, c, &c.name)));
     out
 }
 
@@ -3125,7 +3165,7 @@ mod tests {
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "FOR VALUES FROM (1) TO (20)".into() };
         let changes = [
             Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone() },
-            Change::DetachPartition { table: c, parent: p, columns },
+            Change::DetachPartition { table: c, parent: p, columns, inherited_indexes: vec![], inherited_constraints: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -3193,7 +3233,13 @@ mod tests {
         let (c, p) = (QualName::new("public", "c"), QualName::new("public", "p"));
         let columns = vec!["id".to_owned(), "v".to_owned()];
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "FOR VALUES FROM (1) TO (20)".into() };
-        let detach = Change::DetachPartition { table: c.clone(), parent: p.clone(), columns: columns.clone() };
+        let detach = Change::DetachPartition {
+            table: c.clone(),
+            parent: p.clone(),
+            columns: columns.clone(),
+            inherited_indexes: vec![],
+            inherited_constraints: vec![],
+        };
         let attach = Change::AttachPartition { table: c.clone(), partition_of: of, columns: [columns.clone(), vec!["w".into()]].concat() };
         // The parent's changes, which reach the partition while it is attached.
         let parent = [
@@ -3241,7 +3287,13 @@ mod tests {
                 "ALTER TABLE public.p ATTACH PARTITION public.c DEFAULT"
             ]
         );
-        let detach = Change::DetachPartition { table: c.clone(), parent: p.clone(), columns };
+        let detach = Change::DetachPartition {
+            table: c.clone(),
+            parent: p.clone(),
+            columns,
+            inherited_indexes: vec![],
+            inherited_constraints: vec![],
+        };
         let drop_parent_column =
             Change::DropColumn { table: p.clone(), column: "id".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };
         let drop_parent = drop_table(partitioned("p"));

@@ -1,6 +1,6 @@
 //! Declarative partitioning: what a partition's model holds, refusals, and `schema clean`.
 
-use pgmig::{Model, Options, apply, diff, inspect, plan, schema_plan_clean};
+use pgmig::{Filter, Model, Options, apply, diff, filter_model, inspect, plan, schema_plan_clean};
 use pgmig_model::{ConstraintKind, PartitionOf, QualName};
 
 use crate::support::{TestDb, shadow};
@@ -210,9 +210,9 @@ fn a_partition_detached_from_a_keyed_parent_keeps_its_rows_and_takes_the_desired
     assert_eq!(
         p.statements,
         [
-            "ALTER INDEX public.t_2_v_idx RENAME TO t_2_by_v",
             "ALTER TABLE public.t DETACH PARTITION public.t_2",
             "ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_id",
+            "ALTER INDEX public.t_2_v_idx RENAME TO t_2_by_v",
         ]
     );
     apply(&db.conninfo, &p).expect("apply");
@@ -252,4 +252,35 @@ fn a_partition_of_a_parent_without_keys_is_detached_and_attached_as_before() {
             "ALTER TABLE public.t ATTACH PARTITION public.t_1 FOR VALUES FROM (1) TO (50)",
         ]
     );
+}
+
+/// A column excluded from a partitioned table is excluded from its partitions too, with the
+/// partitions' copies of the parent's indexes over it: a partition is detached with the copies
+/// that are left, and keeps the others unmanaged.
+#[test]
+fn a_partition_is_detached_without_its_copies_over_an_excluded_column() {
+    let parent = "
+        CREATE TABLE t (id int NOT NULL, legacy text) PARTITION BY RANGE (id);
+        CREATE INDEX t_id_idx ON t (id);
+        CREATE INDEX t_legacy_idx ON t (legacy);
+        CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);";
+    let db = TestDb::new();
+    db.connect().batch(&format!("{parent} CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);")).expect("load");
+    let (mut sh, _db) = shadow();
+    sh.load(&format!(
+        "{parent}
+         CREATE TABLE t_2 (id int NOT NULL, legacy text);
+         CREATE INDEX t_2_by_id ON t_2 (id);"
+    ))
+    .expect("load");
+    let filter = Filter::parse::<&str, _>(&[], &["public.*.legacy"]).expect("filter");
+    let from = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    let to = filter_model(&inspect(sh.conn()).expect("inspect"), &filter);
+    let copies = &from.tables[&q("t_2")].inherited.indexes;
+    assert_eq!(copies.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["t_2_id_idx"]);
+    let p = plan(&diff(&from, &to)).expect("plan");
+    assert_eq!(p.statements, ["ALTER TABLE public.t DETACH PARTITION public.t_2", "ALTER INDEX public.t_2_id_idx RENAME TO t_2_by_id"]);
+    apply(&db.conninfo, &p).expect("apply");
+    let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
 }

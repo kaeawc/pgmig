@@ -103,7 +103,8 @@
 //! copies of its parent's indexes and primary key, unique and exclusion constraints, under the
 //! names the model has for them ([`Table::inherited`]). A copy the desired table has under another
 //! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]);
-//! one it lacks is dropped. A standalone table that becomes a partition is first given its
+//! one it lacks is dropped. The detach names what the table has from its parent
+//! ([`Change::DetachPartition`]), so those changes follow it. A standalone table that becomes a partition is first given its
 //! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
 //! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`]. A comment on a
 //! partition's column is the partition's own: it is set with [`Change::SetComment`].
@@ -115,7 +116,10 @@
 //! with its parent's columns: the partition's changes are what is left to do after that, and run
 //! after its ancestors' (so a partition keeping a default of its own while its parent's changes
 //! sets it again). A table attached as a partition is given its own defaults and `NOT NULL` while
-//! it stands alone, and keeps them.
+//! it stands alone, and keeps them. When a parent drops `NOT NULL`, a kept partition to be without
+//! it drops it too: Postgres 18 keeps a partition's `NOT NULL` that is its own as well as its
+//! parent's (from a table attached with it, or one set on the partition), Postgres 15 to 17 drop it
+//! with the parent's, and the model cannot tell them apart.
 //!
 //! Postgres cannot change a table's partition key, or make a table partitioned or not, in place;
 //! a partition's column cannot have another type than its parent's, nor lack `NOT NULL` when its
@@ -442,10 +446,22 @@ pub enum Change {
     },
     /// `ALTER TABLE <parent> DETACH PARTITION <table>`. `columns` are the partition's (its
     /// parent's): the changes made to the table once it stands alone follow the detach.
+    ///
+    /// `inherited_indexes` and `inherited_constraints` name what a partition that stands alone
+    /// once detached has from its parent: its copies of its parent's indexes
+    /// ([`Table::inherited`]), and its copies of its parent's primary key, unique and exclusion
+    /// constraints and its parent's checks and foreign keys. Postgres refuses to drop, rename or
+    /// alter those on a partition, so the changes doing that follow the detach (and are left out
+    /// with it). Empty for a partition attached again; absent from older JSON, and left out of it
+    /// when empty.
     DetachPartition {
         table: QualName,
         parent: QualName,
         columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inherited_indexes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inherited_constraints: Vec<String>,
     },
     /// `ALTER TABLE <parent> ATTACH PARTITION <table> <bound>`. `columns` are the partition's (its
     /// parent's): the changes that make the table's columns match go first.
@@ -2416,6 +2432,8 @@ mod tests {
                 table: QualName::new("public", "c"),
                 parent: QualName::new("public", "p"),
                 columns: vec!["id".into()],
+                inherited_indexes: vec!["c_id_idx".into()],
+                inherited_constraints: vec!["c_pkey".into()],
             },
             Change::AttachPartition {
                 table: QualName::new("public", "c"),
@@ -2881,7 +2899,13 @@ mod tests {
         assert_eq!(
             changes,
             [
-                Change::DetachPartition { table: c.clone(), parent: p.clone(), columns: columns.clone() },
+                Change::DetachPartition {
+                    table: c.clone(),
+                    parent: p.clone(),
+                    columns: columns.clone(),
+                    inherited_indexes: vec![],
+                    inherited_constraints: vec![],
+                },
                 Change::AttachPartition { table: c, partition_of: PartitionOf { parent: p, bound: high.into() }, columns },
             ]
         );
@@ -2954,7 +2978,13 @@ mod tests {
             changes,
             [
                 Change::DropConstraint { table: c.clone(), constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)") },
-                Change::DetachPartition { table: c.clone(), parent: p, columns: vec!["id".into(), "v".into()] },
+                Change::DetachPartition {
+                    table: c.clone(),
+                    parent: p,
+                    columns: vec!["id".into(), "v".into()],
+                    inherited_indexes: vec!["c_id_idx".into(), "c_v_idx".into()],
+                    inherited_constraints: vec!["c_pkey".into(), "c_v_id_key".into()],
+                },
                 Change::RenameConstraint {
                     table: c.clone(),
                     from: "c_pkey".into(),
