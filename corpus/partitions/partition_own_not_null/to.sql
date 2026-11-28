@@ -1,0 +1,10 @@
+CREATE TABLE t (id int NOT NULL, v text, w text) PARTITION BY LIST (id);
+-- NOT NULL of its own.
+CREATE TABLE t_1 PARTITION OF t FOR VALUES IN (1);
+ALTER TABLE t_1 ALTER COLUMN v SET NOT NULL;
+-- Drops its own NOT NULL on v, and keeps w NOT NULL while its parent's w drops it.
+CREATE TABLE t_2 PARTITION OF t FOR VALUES IN (2);
+ALTER TABLE t_2 ALTER COLUMN w SET NOT NULL;
+-- A new partition with NOT NULL of its own.
+CREATE TABLE t_3 PARTITION OF t FOR VALUES IN (3);
+ALTER TABLE t_3 ALTER COLUMN w SET NOT NULL;

@@ -114,6 +114,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
                 indexes: Vec::new(),
                 partition_key: row.get(3).cloned().flatten(),
                 partition_of,
+                inherited: Default::default(),
             },
         );
     }
@@ -248,19 +249,22 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     // A constraint's schema is its table's: pgmem reports `connamespace` as `public` for every
     // constraint (kaeawc/pgmem#147), and Postgres always puts a table's constraints in its schema.
     // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; inherited ones are the parent's.
+    // A partition's copies of its parent's primary key, unique and exclusion constraints are read
+    // too, into [`Table::inherited`]; its copies of checks and foreign keys have the parent's names.
     let constraints = format!(
         "SELECT n.nspname, cl.relname, co.conname, co.contype, pg_get_constraintdef(co.oid), co.condeferrable, co.condeferred, \
                 co.convalidated, co.conkey, fn.nspname, fc.relname, co.confkey, ci.relname, obj_description(co.oid, 'pg_constraint'), \
-                CASE WHEN co.contype IN ('p', 'u') THEN pg_get_indexdef(co.conindid) END, cl.relkind = 'p' \
+                CASE WHEN co.contype IN ('p', 'u') THEN pg_get_indexdef(co.conindid) END, cl.relkind = 'p', {INHERITED} \
          FROM pg_constraint co \
          JOIN pg_class cl ON cl.oid = co.conrelid \
          JOIN pg_namespace n ON n.oid = cl.relnamespace \
          LEFT JOIN pg_class fc ON fc.oid = co.confrelid \
          LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
          LEFT JOIN pg_class ci ON ci.oid = co.conindid \
-         WHERE co.contype IN ('p', 'u', 'c', 'f', 'x') AND co.conislocal AND cl.relkind IN ('r', 'p') AND {USER_SCHEMA} \
-           AND NOT (cl.relispartition AND (co.coninhcount > 0 OR co.conparentid <> 0)) \
-         ORDER BY 1, 2, 3"
+         WHERE co.contype IN ('p', 'u', 'c', 'f', 'x') AND cl.relkind IN ('r', 'p') AND {USER_SCHEMA} \
+           AND CASE WHEN {INHERITED} THEN co.contype IN ('p', 'u', 'x') ELSE co.conislocal END \
+         ORDER BY 1, 2, 3",
+        INHERITED = "(cl.relispartition AND (co.coninhcount > 0 OR co.conparentid <> 0))"
     );
     for row in run(conn, "constraints", &constraints)? {
         let what = "constraints";
@@ -297,12 +301,17 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             on_partitioned_table: text(&row, 15, what)? == "t",
         };
         if let Some(t) = model.tables.get_mut(&table) {
-            t.constraints.push(constraint);
+            if text(&row, 16, what)? == "t" {
+                t.inherited.constraints.push(constraint);
+            } else {
+                t.constraints.push(constraint);
+            }
         }
     }
     // By name in byte order, whatever the server's collation.
     for t in model.tables.values_mut() {
         t.constraints.sort_by(|x, y| x.name.cmp(&y.name));
+        t.inherited.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     }
 
     inspect_indexes(conn, &mut model, &attnames)?;
@@ -315,17 +324,20 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
 ///
 /// The catalog marks what a partition has from its parent: a column's `attinhcount`, a
 /// constraint's `coninhcount` or `conparentid` (`conislocal` is false for those), an index attached
-/// to its parent's in `pg_inherits`. The constraint and index queries leave those out, so what is
-/// left is the partition's own, even when it is defined like one of its parent's. Every column of a
-/// partition is its parent's (`attinhcount > 0`; an attached table's columns too), so a column
-/// stays only when it differs from the parent's ([`partition_column_differs`]).
+/// to its parent's in `pg_inherits`. The constraint and index queries leave those out (and put the
+/// copies of the parent's indexes and primary key, unique and exclusion constraints in
+/// [`Table::inherited`]), so what is left is the partition's own, even when it is defined like one
+/// of its parent's. Every column of a partition is its parent's (`attinhcount > 0`; an attached
+/// table's columns too), so a column stays only when it differs from the parent's
+/// ([`partition_column_differs`]).
 ///
 /// pgmem leaves the marks unset: `attinhcount` 0 (kaeawc/pgmem#288), `coninhcount` and
 /// `conparentid` 0 (kaeawc/pgmem#205), no `pg_inherits` row for an attached index
 /// (kaeawc/pgmem#289). A partition none of whose columns is marked (on Postgres, a partition of a
 /// table without columns, which has nothing to leave out) is compared with its parent instead:
 /// constraints and indexes defined like the parent's ([`inherited_constraint`],
-/// [`inherited_index`]) are taken for the parent's.
+/// [`inherited_index`]) are taken for the parent's, and its copies of the parent's indexes and
+/// keys go to [`Table::inherited`].
 fn keep_partitions_own(model: &mut Model, marked: &BTreeSet<QualName>) {
     let full = model.tables.clone();
     for t in model.tables.values_mut() {
@@ -334,33 +346,45 @@ fn keep_partitions_own(model: &mut Model, marked: &BTreeSet<QualName>) {
         if marked.contains(&t.name) {
             continue;
         }
-        t.constraints.retain(|c| !parent.constraints.iter().any(|pc| inherited_constraint(pc, c)));
+        let parents_constraints: Vec<&Constraint> = parent.constraints.iter().chain(&parent.inherited.constraints).collect();
+        let (copies, own): (Vec<Constraint>, Vec<Constraint>) =
+            t.constraints.drain(..).partition(|c| parents_constraints.iter().any(|pc| inherited_constraint(pc, c)));
+        t.constraints = own;
+        t.inherited.constraints.extend(
+            copies
+                .into_iter()
+                .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)),
+        );
         let name = t.name.clone();
-        t.indexes.retain(|i| !parent.indexes.iter().any(|pi| inherited_index(&parent.name, pi, &name, i)));
+        let parents_indexes: Vec<&Index> = parent.indexes.iter().chain(&parent.inherited.indexes).collect();
+        let (copies, own): (Vec<Index>, Vec<Index>) =
+            t.indexes.drain(..).partition(|i| parents_indexes.iter().any(|pi| inherited_index(&parent.name, pi, &name, i)));
+        t.indexes = own;
+        t.inherited.indexes.extend(copies);
     }
 }
 
 /// The indexes of the model's tables that no constraint owns: not a primary key, unique or
 /// exclusion constraint's (`conindid`; a foreign key's `conindid` is the index it references, which
-/// stays), and not a partition's index attached to its parent's (`pg_inherits`), which Postgres
-/// creates and drops with the parent's.
+/// stays). A partition's index attached to its parent's (`pg_inherits`), which Postgres creates and
+/// drops with the parent's, is a copy of the parent's ([`Table::inherited`]).
 ///
 /// `attnames` maps `(table, attnum)` to column names.
 fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
     let what = "indexes";
     let indexes = format!(
         "SELECT n.nspname, t.relname, i.relname, pg_get_indexdef(x.indexrelid), x.indisunique, x.indkey, \
-                obj_description(i.oid, 'pg_class'), x.indexrelid, t.relkind = 'p' \
+                obj_description(i.oid, 'pg_class'), x.indexrelid, t.relkind = 'p', \
+                EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid) \
          FROM pg_index x \
          JOIN pg_class i ON i.oid = x.indexrelid \
          JOIN pg_class t ON t.oid = x.indrelid \
          JOIN pg_namespace n ON n.oid = t.relnamespace \
          WHERE t.relkind IN ('r', 'p') AND {USER_SCHEMA} \
            AND NOT EXISTS (SELECT 1 FROM pg_constraint co WHERE co.conindid = x.indexrelid AND co.contype IN ('p', 'u', 'x')) \
-           AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid) \
          ORDER BY 1, 2, 3"
     );
-    let mut by_oid: BTreeMap<String, (QualName, usize)> = BTreeMap::new();
+    let mut by_oid: BTreeMap<String, (QualName, bool, usize)> = BTreeMap::new();
     for row in run(conn, what, &indexes)? {
         let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
         let mut columns: Vec<String> = Vec::new();
@@ -380,8 +404,10 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             on_partitioned_table: text(&row, 8, what)? == "t",
         };
         if let Some(t) = model.tables.get_mut(&table) {
-            by_oid.insert(text(&row, 7, what)?, (table, t.indexes.len()));
-            t.indexes.push(index);
+            let inherited = text(&row, 9, what)? == "t";
+            let list = if inherited { &mut t.inherited.indexes } else { &mut t.indexes };
+            by_oid.insert(text(&row, 7, what)?, (table, inherited, list.len()));
+            list.push(index);
         }
     }
     // The columns expressions and predicates use, which `indkey` records as 0.
@@ -389,9 +415,10 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
                 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = x.indrelid \
                   AND d.refobjsubid > 0 ORDER BY 1, 2";
     for row in run(conn, what, used)? {
-        let Some((table, at)) = by_oid.get(&text(&row, 0, what)?) else { continue };
+        let Some((table, inherited, at)) = by_oid.get(&text(&row, 0, what)?) else { continue };
         let Some(name) = attnames.get(&(table.clone(), text(&row, 1, what)?)) else { continue };
-        if let Some(index) = model.tables.get_mut(table).and_then(|t| t.indexes.get_mut(*at))
+        if let Some(index) =
+            model.tables.get_mut(table).and_then(|t| if *inherited { &mut t.inherited.indexes } else { &mut t.indexes }.get_mut(*at))
             && !index.columns.contains(name)
         {
             index.columns.push(name.clone());
@@ -399,6 +426,7 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
     }
     for t in model.tables.values_mut() {
         t.indexes.sort_by(|x, y| x.name.cmp(&y.name));
+        t.inherited.indexes.sort_by(|x, y| x.name.cmp(&y.name));
     }
     Ok(())
 }

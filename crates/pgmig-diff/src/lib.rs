@@ -99,18 +99,29 @@
 //! partition is [`Change::CreateTable`] with them. A partition whose bound changes is detached
 //! and attached again with the new bound ([`Change::DetachPartition`], [`Change::AttachPartition`]).
 //! A partition that becomes a standalone table is detached, and then compared as the table it is
-//! once detached (its parent's columns, checks and foreign keys are its own then). A standalone
-//! table that becomes a partition is first given its parent's columns and checks (and keeps the
-//! constraints and indexes equal to its parent's, which Postgres adopts), then attached. A dropped
-//! partition is [`Change::DropTable`]. A comment on a partition's column is the partition's own:
-//! it is set with [`Change::SetComment`].
+//! once detached: its parent's columns, checks and foreign keys are its own then, and so are its
+//! copies of its parent's indexes and primary key, unique and exclusion constraints, under the
+//! names the model has for them ([`Table::inherited`]). A copy the desired table has under another
+//! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]);
+//! one it lacks is dropped. A standalone table that becomes a partition is first given its
+//! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
+//! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`]. A comment on a
+//! partition's column is the partition's own: it is set with [`Change::SetComment`].
+//!
+//! A partition's own default and `NOT NULL` (those that differ from its parent's) are
+//! [`Change::SetDefault`], [`Change::DropDefault`], [`Change::SetNotNull`] and
+//! [`Change::DropNotNull`] on the partition, with its `ancestors`. Postgres applies a parent's
+//! change to a column's default, `NOT NULL` or type to its partitions, and a new partition starts
+//! with its parent's columns: the partition's changes are what is left to do after that, and run
+//! after its ancestors' (so a partition keeping a default of its own while its parent's changes
+//! sets it again). A table attached as a partition is given its own defaults and `NOT NULL` while
+//! it stands alone, and keeps them.
 //!
 //! Postgres cannot change a table's partition key, or make a table partitioned or not, in place;
-//! and a plan cannot predict the names a detached table's copies of its parent's indexes and
-//! primary key, unique and exclusion constraints get. Those changes, a partition moving to
-//! another parent, and changes to a partition's own columns (those that differ from its parent's,
-//! such as a default of its own) are [`Change::UnsupportedPartitionChange`], which the planner
-//! refuses.
+//! a partition's column cannot have another type than its parent's, nor lack `NOT NULL` when its
+//! parent's has it. Those changes, a partition moving to another parent, and a detach from a table
+//! with indexes or keys when the model lacks the partition's copies of them (a model read by an
+//! older pgmig) are [`Change::UnsupportedPartitionChange`], which the planner refuses.
 //!
 //! # Type changes
 //!
@@ -225,13 +236,22 @@ pub enum Change {
         old_type_ref: Option<QualName>,
         using: Option<String>,
     },
+    /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
+    /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
+    /// column has of its own (see the module doc, "Partitioning"): the tables it is a partition of,
+    /// nearest first. Postgres applies their changes to the column to the partition too, so this
+    /// change runs after them. Absent from older JSON, and left out of it when empty.
     SetNotNull {
         table: QualName,
         column: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     DropNotNull {
         table: QualName,
         column: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `sequences` are the new default's ([`Column::default_sequences`]), `old_sequences` the
     /// replaced one's.
@@ -241,12 +261,16 @@ pub enum Change {
         default: String,
         sequences: Vec<QualName>,
         old_sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `sequences` are the dropped default's.
     DropDefault {
         table: QualName,
         column: String,
         sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `ADD GENERATED ... AS IDENTITY` on an existing column; `type_name` is the column's type
     /// once the other changes have run.
@@ -618,8 +642,8 @@ impl Change {
             Change::AddColumn { table, column } => col(table, &column.name),
             Change::DropColumn { table, column, .. }
             | Change::AlterColumnType { table, column, .. }
-            | Change::SetNotNull { table, column }
-            | Change::DropNotNull { table, column }
+            | Change::SetNotNull { table, column, .. }
+            | Change::DropNotNull { table, column, .. }
             | Change::SetDefault { table, column, .. }
             | Change::DropDefault { table, column, .. }
             | Change::AddIdentity { table, column, .. }
@@ -687,6 +711,7 @@ impl Change {
 /// it and set after (adding the [`Change::DropDefault`] and [`Change::SetDefault`] the diff left
 /// out because the default did not change).
 pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Change> {
+    let b_original = b;
     // The models the diff compared (a table detached or attached as it stands alone).
     let prepared = partitions::prepare(a, b);
     let (a, b) = (&prepared.a, &prepared.b);
@@ -703,10 +728,19 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
             extra.push((table.clone(), new, old.default_sequences));
         }
     }
+    let originals = b_original;
     for (table, new, old_sequences) in extra {
         let here = |t: &QualName, c: &str| *t == table && c == new.name;
+        // Postgres drops and sets the partitions' defaults with the parent's: those with one of
+        // their own set it again after.
+        partitions_own_defaults(originals, &table, &new.name, &mut changes);
         if !changes.iter().any(|c| matches!(c, Change::DropDefault { table: t, column: c, .. } if here(t, c))) {
-            changes.push(Change::DropDefault { table: table.clone(), column: new.name.clone(), sequences: old_sequences.clone() });
+            changes.push(Change::DropDefault {
+                table: table.clone(),
+                column: new.name.clone(),
+                sequences: old_sequences.clone(),
+                ancestors: vec![],
+            });
         }
         if let Some(default) = &new.default
             && !changes.iter().any(|c| matches!(c, Change::SetDefault { table: t, column: c, .. } if here(t, c)))
@@ -718,10 +752,47 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
                 sequences: new.default_sequences.clone(),
                 // Released by the drop above.
                 old_sequences: Vec::new(),
+                ancestors: vec![],
             });
         }
     }
     changes
+}
+
+/// The [`Change::SetDefault`] or [`Change::DropDefault`] of the partitions of `table` (at any
+/// depth) in `b` whose column `column` has a default of its own, after `table`'s default is dropped
+/// and set again, which reaches them; unless `changes` has it already. Shallower partitions first.
+fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &mut Vec<Change>) {
+    let mut under: Vec<(Vec<QualName>, &Table)> = b
+        .tables
+        .values()
+        .map(|t| (b.partition_ancestors(&t.name).iter().map(|p| p.name.clone()).collect::<Vec<_>>(), t))
+        .filter(|(ancestors, _)| ancestors.contains(table))
+        .collect();
+    under.sort_by_key(|(ancestors, _)| ancestors.len());
+    for (ancestors, t) in under {
+        let effective = |name: &QualName| b.table_columns(name).and_then(|cs| cs.into_iter().find(|c| c.name == column));
+        let (Some(own), Some(parent)) = (effective(&t.name), effective(&ancestors[0])) else { continue };
+        if own.default == parent.default
+            || changes.iter().any(|c| {
+                matches!(c, Change::SetDefault { table: x, column: y, .. } | Change::DropDefault { table: x, column: y, .. }
+                    if *x == t.name && y == column)
+            })
+        {
+            continue;
+        }
+        changes.push(match own.default {
+            Some(default) => Change::SetDefault {
+                table: t.name.clone(),
+                column: column.to_owned(),
+                default,
+                sequences: own.default_sequences,
+                old_sequences: Vec::new(),
+                ancestors,
+            },
+            None => Change::DropDefault { table: t.name.clone(), column: column.to_owned(), sequences: Vec::new(), ancestors },
+        });
+    }
 }
 
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
@@ -1312,11 +1383,15 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                     default: new.clone(),
                     sequences: col.default_sequences.clone(),
                     old_sequences: old.default_sequences.clone(),
+                    ancestors: vec![],
                 });
             }
-            (Some(_), None) => {
-                changes.push(Change::DropDefault { table: table.clone(), column: column(), sequences: old.default_sequences.clone() })
-            }
+            (Some(_), None) => changes.push(Change::DropDefault {
+                table: table.clone(),
+                column: column(),
+                sequences: old.default_sequences.clone(),
+                ancestors: vec![],
+            }),
             _ => {}
         }
         match (&old.identity, &col.identity) {
@@ -1343,8 +1418,8 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
         }
         set_comment(CommentTarget::Column { table: table.clone(), column: column() }, old.comment.as_ref(), col.comment.as_ref(), changes);
         match (old.not_null, col.not_null) {
-            (false, true) => changes.push(Change::SetNotNull { table: table.clone(), column: column() }),
-            (true, false) => changes.push(Change::DropNotNull { table: table.clone(), column: column() }),
+            (false, true) => changes.push(Change::SetNotNull { table: table.clone(), column: column(), ancestors: vec![] }),
+            (true, false) => changes.push(Change::DropNotNull { table: table.clone(), column: column(), ancestors: vec![] }),
             _ => {}
         }
     }
@@ -1398,6 +1473,7 @@ fn removed_indexes(a: &Model, b: &Model) -> BTreeSet<(QualName, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgmig_model::Inherited;
 
     /// Kind names are part of pgmig's interface (`skip`): they are the changes' `kind` tags.
     #[test]
@@ -1408,7 +1484,7 @@ mod tests {
         }
         let changes = [
             Change::DropSchema("app".into()),
-            Change::DropNotNull { table: QualName::new("public", "t"), column: "c".into() },
+            Change::DropNotNull { table: QualName::new("public", "t"), column: "c".into(), ancestors: vec![] },
             Change::SetComment { target: CommentTarget::Schema("app".into()), comment: None },
         ];
         for c in &changes {
@@ -1442,7 +1518,16 @@ mod tests {
         let name = QualName::new("public", "t");
         m.tables.insert(
             name.clone(),
-            Table { name, columns, comment: None, constraints: vec![], indexes: vec![], partition_key: None, partition_of: None },
+            Table {
+                name,
+                columns,
+                comment: None,
+                constraints: vec![],
+                indexes: vec![],
+                partition_key: None,
+                partition_of: None,
+                inherited: Default::default(),
+            },
         );
         m
     }
@@ -1473,8 +1558,9 @@ mod tests {
             default: default.into(),
             sequences: vec![],
             old_sequences: vec![],
+            ancestors: vec![],
         };
-        let drop = |column: &str| Change::DropDefault { table: t.clone(), column: column.into(), sequences: vec![] };
+        let drop = |column: &str| Change::DropDefault { table: t.clone(), column: column.into(), sequences: vec![], ancestors: vec![] };
         assert_eq!(
             changes,
             [
@@ -1521,7 +1607,7 @@ mod tests {
                     old_type_ref: None,
                     using: None
                 },
-                Change::SetNotNull { table: t.clone(), column: "id".into() },
+                Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
                 Change::DropColumn { table: t, column: "gone".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             ]
@@ -1544,6 +1630,7 @@ mod tests {
                 indexes: vec![],
                 partition_key: None,
                 partition_of: None,
+                inherited: Default::default(),
             },
         );
         m
@@ -1829,7 +1916,7 @@ mod tests {
         let serial = Column { default: Some("nextval('s'::regclass)".into()), default_sequences: vec![s.clone()], ..col("id", "integer") };
         assert_eq!(
             diff(&model(vec![serial.clone()]), &model(vec![col("id", "integer")])),
-            vec![Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![s.clone()] }]
+            vec![Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![s.clone()], ancestors: vec![] }]
         );
         assert_eq!(
             diff(&model(vec![col("id", "integer")]), &model(vec![serial])),
@@ -1838,7 +1925,8 @@ mod tests {
                 column: "id".into(),
                 default: "nextval('s'::regclass)".into(),
                 sequences: vec![s],
-                old_sequences: vec![]
+                old_sequences: vec![],
+                ancestors: vec![]
             }]
         );
     }
@@ -1893,6 +1981,7 @@ mod tests {
                     indexes: vec![],
                     partition_key: None,
                     partition_of: None,
+                    inherited: Default::default(),
                 },
             );
         }
@@ -2199,6 +2288,7 @@ mod tests {
             indexes: vec![idx("t_n_idx", "(n)")],
             partition_key: None,
             partition_of: None,
+            inherited: Default::default(),
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -2226,10 +2316,17 @@ mod tests {
                 old_type_ref: Some(e.clone()),
                 using: Some("id::bigint".into()),
             },
-            Change::SetNotNull { table: t.clone(), column: id() },
-            Change::DropNotNull { table: t.clone(), column: id() },
-            Change::SetDefault { table: t.clone(), column: id(), default: "0".into(), sequences: vec![], old_sequences: vec![s.clone()] },
-            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()] },
+            Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
+            Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
+            Change::SetDefault {
+                table: t.clone(),
+                column: id(),
+                default: "0".into(),
+                sequences: vec![],
+                old_sequences: vec![s.clone()],
+                ancestors: vec![],
+            },
+            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], ancestors: vec![] },
             Change::AddIdentity { table: t.clone(), column: id(), type_name: "integer".into(), identity: identity.clone() },
             Change::AlterIdentity {
                 table: t.clone(),
@@ -2418,7 +2515,7 @@ mod tests {
         let json = |c: &Change| serde_json::to_string(c).expect("serialize");
         assert_eq!(json(&Change::CreateSchema("app".into())), r#"{"kind":"create_schema","data":"app"}"#);
         assert_eq!(
-            json(&Change::SetNotNull { table: t.clone(), column: "id".into() }),
+            json(&Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] }),
             r#"{"kind":"set_not_null","data":{"table":{"schema":"public","name":"t"},"column":"id"}}"#
         );
         assert_eq!(
@@ -2722,6 +2819,7 @@ mod tests {
                     indexes: vec![],
                     partition_key: None,
                     partition_of: None,
+                    inherited: Default::default(),
                 }
             },
         );
@@ -2738,6 +2836,7 @@ mod tests {
                     indexes: vec![],
                     partition_key: None,
                     partition_of: Some(of),
+                    inherited: Default::default(),
                 },
             );
         }
@@ -2748,7 +2847,16 @@ mod tests {
         let n = QualName::new("public", name);
         m.tables.insert(
             n.clone(),
-            Table { name: n, columns, comment: None, constraints: vec![], indexes: vec![], partition_key: None, partition_of: None },
+            Table {
+                name: n,
+                columns,
+                comment: None,
+                constraints: vec![],
+                indexes: vec![],
+                partition_key: None,
+                partition_of: None,
+                inherited: Default::default(),
+            },
         );
     }
 
@@ -2793,12 +2901,68 @@ mod tests {
     }
 
     #[test]
-    fn a_partition_cannot_be_detached_from_a_table_with_a_key() {
+    fn a_partition_is_not_detached_from_a_table_with_a_key_when_the_model_lacks_its_copies() {
+        // A model read by an older pgmig: the partition has no copies of the parent's key.
         let key = Constraint { kind: ConstraintKind::PrimaryKey, ..check("p_pkey", "PRIMARY KEY (id)") };
         let mut to = partitioned(vec![key.clone()], &[]);
         standalone(&mut to, "c", vec![col("id", "integer")]);
         let changes = diff(&partitioned(vec![key], &[("c", LOW)]), &to);
-        assert!(changes.iter().any(|c| matches!(c, Change::UnsupportedPartitionChange { name, .. } if name.name == "c")), "{changes:?}");
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::UnsupportedPartitionChange { name, detail }
+                if name.name == "c" && detail.contains("inspect the database again"))),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_detached_partition_renames_or_drops_its_copies_of_its_parents_keys_and_indexes() {
+        let key = |name: &str, kind: ConstraintKind, definition: &str| Constraint { kind, ..check(name, definition) };
+        let index = |table: &str, name: &str, column: &str| Index {
+            name: name.into(),
+            definition: format!("CREATE INDEX {name} ON public.{table} USING btree ({column})"),
+            unique: false,
+            columns: vec![column.into()],
+            comment: None,
+            on_partitioned_table: false,
+        };
+        let parent_keys = vec![
+            key("p_pkey", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)"),
+            key("p_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
+        ];
+        let mut from = partitioned(parent_keys.clone(), &[("c", LOW)]);
+        let p = from.tables.get_mut(&QualName::new("public", "p")).expect("p");
+        p.indexes = vec![index("p", "p_v_idx", "v"), index("p", "p_id_idx", "id")];
+        let c = QualName::new("public", "c");
+        from.tables.get_mut(&c).expect("c").inherited = Inherited {
+            constraints: vec![
+                key("c_pkey", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)"),
+                key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
+            ],
+            indexes: vec![index("c", "c_id_idx", "id"), index("c", "c_v_idx", "v")],
+        };
+        let mut to = partitioned(parent_keys, &[]);
+        to.tables.get_mut(&QualName::new("public", "p")).expect("p").indexes = from.tables[&QualName::new("public", "p")].indexes.clone();
+        // The detached table keeps its primary key under another name, one index under its own
+        // and the other under another name, and drops its unique constraint.
+        standalone(&mut to, "c", vec![Column { not_null: true, ..col("id", "integer") }, col("v", "text")]);
+        let t = to.tables.get_mut(&c).expect("c");
+        t.constraints = vec![key("c_primary", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)")];
+        t.indexes = vec![index("c", "c_by_v", "v"), index("c", "c_id_idx", "id")];
+        let changes = diff(&from, &to);
+        let p = QualName::new("public", "p");
+        assert_eq!(
+            changes,
+            [
+                Change::DropConstraint { table: c.clone(), constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)") },
+                Change::DetachPartition { table: c.clone(), parent: p, columns: vec!["id".into(), "v".into()] },
+                Change::RenameConstraint {
+                    table: c.clone(),
+                    from: "c_pkey".into(),
+                    to: key("c_primary", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)")
+                },
+                Change::RenameIndex { table: c, from: "c_v_idx".into(), to: "c_by_v".into() },
+            ]
+        );
     }
 
     #[test]
@@ -2881,15 +3045,82 @@ mod tests {
     }
 
     #[test]
-    fn a_partitions_own_columns_are_unsupported_when_new_or_changed() {
-        let own = Column { default: Some("7".into()), ..col("v", "text") };
-        let mut to = partitioned(vec![], &[("c", LOW)]);
-        to.tables.get_mut(&QualName::new("public", "c")).expect("c").columns = vec![own];
-        for from in [partitioned(vec![], &[]), partitioned(vec![], &[("c", LOW)])] {
-            let changes = diff(&from, &to);
-            assert!(changes.iter().any(|c| matches!(c, Change::UnsupportedPartitionChange { .. })), "{changes:?}");
+    fn a_partitions_own_default_and_not_null_are_set_after_its_parents_changes() {
+        let c = QualName::new("public", "c");
+        let p = QualName::new("public", "p");
+        // `p.v` has `parent_default`; `c.v` has `own` of its own (or none, when `None`).
+        let with = |parent_default: Option<&str>, own: Option<Column>| {
+            let mut m = partitioned(vec![], &[("c", LOW)]);
+            m.tables.get_mut(&p).expect("p").columns[1].default = parent_default.map(str::to_owned);
+            m.tables.get_mut(&c).expect("c").columns = own.into_iter().collect();
+            m
+        };
+        let default = |d: Option<&str>| Column { default: d.map(str::to_owned), ..col("v", "text") };
+        let set = |d: &str| Change::SetDefault {
+            table: c.clone(),
+            column: "v".into(),
+            default: d.into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            ancestors: vec![p.clone()],
+        };
+        let set_parent = |d: &str| Change::SetDefault {
+            table: p.clone(),
+            column: "v".into(),
+            default: d.into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            ancestors: vec![],
+        };
+
+        // A new partition: created with its parent's columns, then given its own default.
+        let changes = diff(&partitioned(vec![], &[]), &with(None, Some(default(Some("'own'::text")))));
+        let [Change::CreateTable(t), own] = &changes[..] else { panic!("{changes:?}") };
+        assert!(t.columns.is_empty(), "{t:?}");
+        assert_eq!(own, &set("'own'::text"));
+        // A kept partition given a default of its own, or no default while its parent has one.
+        assert_eq!(diff(&with(None, None), &with(None, Some(default(Some("'own'::text"))))), [set("'own'::text")]);
+        assert_eq!(
+            diff(&with(Some("'p'::text"), None), &with(Some("'p'::text"), Some(default(None)))),
+            [Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p.clone()] }]
+        );
+        // The parent's new default reaches the partition: one that keeps its own sets it again
+        // after, one that takes the parent's has nothing to do.
+        let own = || Some(default(Some("'own'::text")));
+        assert_eq!(diff(&with(None, own()), &with(Some("'p'::text"), own())), [set_parent("'p'::text"), set("'own'::text")]);
+        assert_eq!(diff(&with(None, own()), &with(Some("'p'::text"), None)), [set_parent("'p'::text")]);
+        // NOT NULL of its own, and dropped again.
+        let not_null = Some(Column { not_null: true, ..col("v", "text") });
+        let set_not_null = Change::SetNotNull { table: c.clone(), column: "v".into(), ancestors: vec![p.clone()] };
+        assert_eq!(diff(&with(None, None), &with(None, not_null.clone())), [set_not_null]);
+        assert_eq!(
+            diff(&with(None, not_null.clone()), &with(None, None)),
+            [Change::DropNotNull { table: c.clone(), column: "v".into(), ancestors: vec![p.clone()] }]
+        );
+        assert!(diff(&with(None, not_null.clone()), &with(None, not_null)).is_empty());
+    }
+
+    #[test]
+    fn a_partitions_column_of_another_type_or_nullable_under_a_not_null_parent_is_unsupported() {
+        let c = QualName::new("public", "c");
+        let own = |column: Column| {
+            let mut m = partitioned(vec![], &[("c", LOW)]);
+            m.tables.get_mut(&c).expect("c").columns = vec![column];
+            m
+        };
+        for (column, detail) in [
+            (col("v", "varchar"), "its column v cannot have a type other than its parent's (varchar rather than text)"),
+            // `p.id` is NOT NULL.
+            (col("id", "integer"), "its column id cannot drop NOT NULL: its parent's column is NOT NULL"),
+        ] {
+            for from in [partitioned(vec![], &[]), partitioned(vec![], &[("c", LOW)])] {
+                let changes = diff(&from, &own(column.clone()));
+                assert!(
+                    changes.iter().any(|ch| matches!(ch, Change::UnsupportedPartitionChange { detail: d, .. } if d == detail)),
+                    "{changes:?}"
+                );
+            }
         }
-        assert!(diff(&to, &to).is_empty());
     }
 
     #[test]

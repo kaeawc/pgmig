@@ -194,7 +194,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
     }
     let (Some(at), Some(sat)) = (column_of(c), column_of(s)) else {
         return primary_key_columns(s).is_some_and(|(t, cols)| match c {
-            Change::DropNotNull { table, column } => table == t && cols.contains(column),
+            Change::DropNotNull { table, column, .. } => table == t && cols.contains(column),
             _ => false,
         });
     };
@@ -329,8 +329,8 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
 fn column_of(c: &Change) -> Option<(&QualName, &str)> {
     match c {
         Change::AlterColumnType { table, column, .. }
-        | Change::SetNotNull { table, column }
-        | Change::DropNotNull { table, column }
+        | Change::SetNotNull { table, column, .. }
+        | Change::DropNotNull { table, column, .. }
         | Change::SetDefault { table, column, .. }
         | Change::DropDefault { table, column, .. }
         | Change::AddIdentity { table, column, .. }
@@ -375,6 +375,7 @@ mod tests {
             indexes: vec![],
             partition_key: None,
             partition_of: None,
+            inherited: Default::default(),
         }
     }
 
@@ -396,7 +397,7 @@ mod tests {
             Change::RenameTable { from: users, to: "accounts".into() },
             Change::RenameColumn { table: accounts.clone(), from: "a".into(), to: "b".into() },
             Change::AddColumn { table: accounts.clone(), column: col("c") },
-            Change::SetNotNull { table: accounts, column: "b".into() },
+            Change::SetNotNull { table: accounts, column: "b".into(), ancestors: vec![] },
             Change::AddColumn { table: QualName::new("public", "other"), column: col("c") },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::RenameTable]), &PlanOptions::default());
@@ -474,6 +475,7 @@ mod tests {
             default: default.into(),
             sequences: vec![],
             old_sequences: vec![],
+            ancestors: vec![],
         };
         for rename in [
             Change::RenameEnum { from: QualName::new("public", "mood"), to: "feeling".into() },
@@ -544,7 +546,7 @@ mod tests {
     fn a_type_change_using_a_cast_goes_with_its_default() {
         let t = QualName::new("public", "t");
         let changes = vec![
-            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![] },
+            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![], ancestors: vec![] },
             Change::AlterColumnType {
                 table: t.clone(),
                 column: "c".into(),
@@ -553,8 +555,15 @@ mod tests {
                 old_type_ref: None,
                 using: Some("c::integer".into()),
             },
-            Change::SetDefault { table: t.clone(), column: "c".into(), default: "1".into(), sequences: vec![], old_sequences: vec![] },
-            Change::DropNotNull { table: t, column: "d".into() },
+            Change::SetDefault {
+                table: t.clone(),
+                column: "c".into(),
+                default: "1".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                ancestors: vec![],
+            },
+            Change::DropNotNull { table: t, column: "d".into(), ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropDefault]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
@@ -585,7 +594,7 @@ mod tests {
                 owned_sequences: vec![seq.clone()],
             },
             Change::DropIdentity { table: t.clone(), column: "id".into(), sequence: QualName::new("public", "t_id_seq") },
-            Change::DropNotNull { table: t.clone(), column: "id".into() },
+            Change::DropNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
             Change::DropColumn { table: t, column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropSequence]), &PlanOptions::default());

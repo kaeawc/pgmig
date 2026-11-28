@@ -417,6 +417,7 @@ mod tests {
             indexes: vec![index("t_id_idx", "id"), index("t_legacy_idx", "legacy")],
             partition_key: None,
             partition_of: None,
+            inherited: Default::default(),
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -427,6 +428,7 @@ mod tests {
             indexes: vec![],
             partition_key: None,
             partition_of: None,
+            inherited: Default::default(),
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });

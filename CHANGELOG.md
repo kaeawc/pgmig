@@ -72,12 +72,22 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `DETACH PARTITION` a partition kept as a standalone table before its parent changes, make a
   standalone table's columns and checks match its parent's and then `ATTACH PARTITION` it, and
   detach and attach again a partition whose bound changes, after the changes to its parent reach
-  it. A comment on a partition's column is set with `COMMENT ON COLUMN`. A changed partition key, a table becoming partitioned or not, a partition
-  moving to another parent, changes to a partition's own columns, and a detach from a table with
-  indexes or primary key, unique or exclusion constraints are refused as unsupported, naming the
-  table. An index on a partitioned table is created on its partitions too (Postgres prints it
-  `ON ONLY`). New kinds of change: `attach_partition`, `detach_partition`,
-  `unsupported_partition_change`.
+  it. A comment on a partition's column is set with `COMMENT ON COLUMN`. A partition's own column
+  default and `NOT NULL` (other than its parent's) are planned with `ALTER TABLE <partition> ALTER
+  COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`, for new, kept and attached partitions,
+  after the changes to its parents' column that Postgres applies to it (a partition that keeps its
+  own default while the parent's changes sets it again); those changes carry the partition's
+  `ancestors`, left out of the JSON when empty. A detached partition keeps its copies of its
+  parent's indexes and primary key, unique and exclusion constraints under the names Postgres gave
+  them: the model holds them as `Table.inherited` (`constraints`, `indexes`; left out of the JSON
+  when empty, and of the fingerprint), and the plan renames a copy the desired table has under
+  another name (`ALTER INDEX ... RENAME`, `ALTER TABLE ... RENAME CONSTRAINT`) and drops one it
+  lacks. A changed partition key, a table becoming partitioned or not, a partition moving to
+  another parent, a partition column of another type than its parent's or without `NOT NULL` when
+  its parent's has it, and a detach planned from a model without the partition's copies (read by
+  an older pgmig) are refused as unsupported, naming the table. An index on a partitioned table is
+  created on its partitions too (Postgres prints it `ON ONLY`). New kinds of change:
+  `attach_partition`, `detach_partition`, `unsupported_partition_change`.
 
 - Saved plans: `pgmig schema plan --url <db> --to <desired> --out plan.json` writes the plan
   `schema apply` would run (same flags, `--verify` included) as a versioned JSON file with its SQL

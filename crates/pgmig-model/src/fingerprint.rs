@@ -29,7 +29,8 @@
 //! default), [`Identity::sequence`] (whatever name Postgres picked), and a constraint's flags,
 //! columns and references (which say nothing its definition doesn't; the referenced index name
 //! is the catalog's), and an index's uniqueness and columns (its definition says them) and whether its
-//! table is partitioned (the table says that).
+//! table is partitioned (the table says that), and a partition's copies of its parent's indexes and
+//! keys ([`Table::inherited`], named by the server).
 //!
 //! Indexes, domains, composite types and partitioning entered the fingerprint without a new [`FORMAT`]: a model
 //! without them writes no record of them, so its fingerprint is what it was. A schema with them
@@ -127,7 +128,9 @@ pub fn canonical(model: &Model) -> String {
         w.opt(comment).end();
     }
     for t in tables.values() {
-        let Table { name, columns, comment, constraints, indexes, partition_key, partition_of } = t;
+        // A partition's copies of its parent's indexes and keys are named by the server, and the
+        // diff does not compare them.
+        let Table { name, columns, comment, constraints, indexes, partition_key, partition_of, inherited: _ } = t;
         w.tag("table").name(name).opt(comment).end();
         // Written only for partitioned tables and partitions, so other tables keep their records.
         if let Some(key) = partition_key {
@@ -384,6 +387,7 @@ mod tests {
                 indexes,
                 partition_key: None,
                 partition_of: None,
+                inherited: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -475,6 +479,11 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
             ("index columns", |m| table(m).indexes[0].columns.clear()),
             ("index unique flag", |m| table(m).indexes[1].unique = false),
             ("constraint referenced index", |m| table(m).constraints[1].references.as_mut().expect("references").constraint = None),
+            ("a partition's copies of its parent's indexes and keys", |m| {
+                let t = table(m);
+                t.inherited.indexes = t.indexes.clone();
+                t.inherited.constraints = t.constraints.clone();
+            }),
         ];
         for (what, change) in unchanged {
             let mut m = sample();

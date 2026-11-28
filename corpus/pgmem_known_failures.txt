@@ -19,3 +19,5 @@ domains/comments  # kaeawc/pgmem#264
 domains/over_enum  # kaeawc/pgmem#269
 renames/enum  # kaeawc/pgmem#303
 renames/column_with_serial  # kaeawc/pgmem#306
+partitions/detach_expression_index_copy  # kaeawc/pgmem#309
+partitions/new_partition_with_column_options  # kaeawc/pgmem#310
